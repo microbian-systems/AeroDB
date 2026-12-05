@@ -79,7 +79,11 @@ public class GraphQueueTests
     [Test]
     public async Task Relate_Queued_ExecutesInSaveChangesAsync()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<Person>();
+            o.Schema.Edge<Knows, Person, Person>(_ => { });
+        });
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         // Store two people and retrieve their RecordIds
@@ -199,7 +203,11 @@ public class GraphQueueTests
     [Test]
     public async Task ClearChanges_ClearsQueuedRelations()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<Person>();
+            o.Schema.Edge<Knows, Person, Person>(_ => { });
+        });
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         // Create two People
@@ -275,6 +283,8 @@ public class GraphQueueTests
 
         await using var store = await TestHarness.CreateStoreAsync(o =>
         {
+            o.Schema.For<Person>();
+            o.Schema.Edge<Knows, Person, Person>(_ => { });
             o.Listeners.Add(failingListener);
         });
 
@@ -398,7 +408,11 @@ public class GraphQueueTests
     public async Task Relate_WithoutSaveChangesAsync_DoesNotPersistOrphanedEdge()
     {
         // ── Arrange ─────────────────────────────────────────────────
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<Person>();
+            o.Schema.Edge<Knows, Person, Person>(_ => { });
+        });
         await using (var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None }))
         {
             // Store two people
@@ -456,7 +470,11 @@ public class GraphQueueTests
         //   6. Bob   → Diana     (colleague)  ← diamond
         // ───────────────────────────────────────────────────────────
 
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<Person>();
+            o.Schema.Edge<Knows, Person, Person>(_ => { });
+        });
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         // 1. Store 6 people

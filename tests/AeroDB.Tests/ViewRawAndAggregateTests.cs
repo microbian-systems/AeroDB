@@ -160,12 +160,14 @@ public class ViewRawAndAggregateTests
             "CREATE raw_view_order CONTENT { product: 'Apple', amount: 10, category: 'food' };", null);
         await surrealSession.RawQuery(
             "CREATE raw_view_order CONTENT { product: 'Banana', amount: 5, category: 'food' };", null);
+        await surrealSession.RawQuery(
+            "CREATE raw_view_order CONTENT { product: 'Cola', amount: 30, category: 'drink' };", null);
 
         // Create a view
         var schemaManager = new SchemaManager();
         var view = new ViewDefinition<RawViewOrder>("food_orders_view")
             .From<RawViewOrder>()
-            .RawView("SELECT product, amount FROM raw_view_order WHERE category = 'food'");
+            .RawView("SELECT id, product, amount FROM raw_view_order WHERE category = 'food'");
 
         await schemaManager.EnsureViewAsync(surrealSession, view);
 
@@ -174,15 +176,17 @@ public class ViewRawAndAggregateTests
         var results = await querySession.View<RawViewOrder>("food_orders_view")
             .ToListAsync();
 
-        results.ShouldNotBeNull();
-        results.Count.ShouldBeGreaterThanOrEqualTo(0);
+        results.Count.ShouldBe(2);
+        results.Select(x => x.Product).Order().ShouldBe(["Apple", "Banana"]);
 
         // Try with a WHERE on top of the view
         var filtered = await querySession.View<RawViewOrder>("food_orders_view")
             .Where(x => x.Amount > 5)
             .ToListAsync();
 
-        filtered.ShouldNotBeNull();
+        filtered.Count.ShouldBe(1);
+        filtered[0].Product.ShouldBe("Apple");
+        filtered[0].Amount.ShouldBe(10m);
     }
 
     // ════════════════════════════════════════════════════════════
@@ -333,9 +337,11 @@ public class ViewRawAndAggregateTests
             .AggregateQuery(b => b
                 .Count().As("cnt")
                 .Sum(x => x.Amount).As("total"))
-            .ToListAsync();
+            .ToListAsync<FilteredViewAggregateRegressionTests.Summary>();
 
-        results.ShouldNotBeNull();
+        results.Count.ShouldBe(1);
+        results[0].Count.ShouldBe(2);
+        results[0].Total.ShouldBe(30m);
     }
 
     // ════════════════════════════════════════════════════════════

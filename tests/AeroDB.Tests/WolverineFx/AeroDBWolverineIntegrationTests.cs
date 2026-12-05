@@ -63,13 +63,32 @@ public class AeroDBWolverineIntegrationTests
         Action<WolverineOptions>? extraWolverineConfig = null,
         Action<StoreOptions>? configureStore = null)
     {
+        // Wolverine durability uses its own fixed coordinator database. In
+        // DatabasePerTenant mode DocumentStore intentionally does not select a
+        // client until a tenant session is opened, and each tenant must receive
+        // an independently owned client rather than sharing this coordinator.
         var surrealDbClient = new SurrealDbMemoryClient();
         var documentStore = Documents.For(o =>
         {
-            o.ClientFactory = () => surrealDbClient;
             configureStore?.Invoke(o);
+            o.ClientFactory = () => o.TenancyStyle == TenancyStyle.DatabasePerTenant
+                ? new SurrealDbMemoryClient()
+                : surrealDbClient;
         });
         await documentStore.InitializeAsync();
+
+        if (documentStore.Options.TenancyStyle == TenancyStyle.DatabasePerTenant)
+        {
+            var ns = documentStore.Options.Namespace ?? "test";
+            var database = documentStore.Options.Database ?? "test";
+            await surrealDbClient.Connect();
+            var scope = await surrealDbClient.RawQuery(
+                $"DEFINE NAMESPACE IF NOT EXISTS `{ns}`; " +
+                $"USE NS `{ns}`; " +
+                $"DEFINE DATABASE IF NOT EXISTS `{database}`;");
+            scope.EnsureAllOks();
+            await surrealDbClient.Use(ns, database);
+        }
 
         var host = Host.CreateDefaultBuilder()
             .ConfigureServices(services =>
@@ -494,17 +513,32 @@ public class AeroDBWolverineIntegrationTests
 
         var docStore = host.Services.GetRequiredService<IDocumentStore>();
 
-        // Verify tenant-scoped session via WithTenant
+        // Write a document through Gamma's tenant-scoped client.
         var tenantStore = docStore.WithTenant("tenant-gamma");
-        await using var tenantSession = await tenantStore.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
-        tenantSession.ShouldNotBeNull();
-        tenantSession.TenantId.ShouldBe("tenant-gamma");
+        await using (var tenantSession = await tenantStore.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None }))
+        {
+            tenantSession.ShouldNotBeNull();
+            tenantSession.TenantId.ShouldBe("tenant-gamma");
+            tenantSession.Store(new Person { Name = "gamma-only", Age = 42 });
+            await tenantSession.SaveChangesAsync();
+        }
 
-        // Verify different tenant gets different session
+        // Delta's independently scoped database must not observe Gamma's document.
         var tenantStore2 = docStore.WithTenant("tenant-delta");
-        await using var tenantSession2 = await tenantStore2.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
-        tenantSession2.ShouldNotBeNull();
-        tenantSession2.TenantId.ShouldBe("tenant-delta");
+        await using (var tenantSession2 = await tenantStore2.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None }))
+        {
+            tenantSession2.ShouldNotBeNull();
+            tenantSession2.TenantId.ShouldBe("tenant-delta");
+            await tenantSession2.ExecuteSqlAsync("DEFINE TABLE IF NOT EXISTS person SCHEMALESS;");
+            (await tenantSession2.Query<Person>().ToListAsync()).ShouldBeEmpty();
+        }
+
+        // Reopening Gamma proves the original tenant still owns its persisted document.
+        await using var reopenedGamma = await docStore.WithTenant("tenant-gamma")
+            .OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
+        var gammaPeople = await reopenedGamma.Query<Person>().ToListAsync();
+        gammaPeople.Count.ShouldBe(1);
+        gammaPeople[0].Name.ShouldBe("gamma-only");
     }
 
     // ─── Test 14: Ancillary Store — handler with IDocumentStore ───

@@ -141,11 +141,11 @@ public class SchemaModeTests
             SchemaMode.Strict);
 
         await surrealSession.Received(1).RawQuery(
-            "DEFINE FIELD attribution ON TABLE strict_media_document TYPE option<object> FLEXIBLE;",
+            "DEFINE FIELD IF NOT EXISTS attribution ON TABLE strict_media_document TYPE option<object> FLEXIBLE;",
             null,
             Arg.Any<CancellationToken>());
         await surrealSession.Received(1).RawQuery(
-            "DEFINE FIELD credits ON TABLE strict_media_document TYPE option<array<object>> FLEXIBLE;",
+            "DEFINE FIELD IF NOT EXISTS credits ON TABLE strict_media_document TYPE option<array<object>> FLEXIBLE;",
             null,
             Arg.Any<CancellationToken>());
         await surrealSession.Received(1).RawQuery(
@@ -153,7 +153,7 @@ public class SchemaModeTests
             null,
             Arg.Any<CancellationToken>());
         await surrealSession.Received(1).RawQuery(
-            "DEFINE FIELD metadata ON TABLE strict_media_document TYPE option<object> FLEXIBLE;",
+            "DEFINE FIELD IF NOT EXISTS metadata ON TABLE strict_media_document TYPE option<object> FLEXIBLE;",
             null,
             Arg.Any<CancellationToken>());
     }

@@ -500,7 +500,7 @@ public class AeroDBDocumentGenerator : IIncrementalGenerator
             "AeroDB.Sable.GeometryPolygon" or "global::AeroDB.Sable.GeometryPolygon" or "GeometryPolygon" => "geometry",
             "string" => "string",
             "System.Guid" => "uuid",
-            "long" or "int" or "short" or "byte" or "System.Int64" or "System.Int32" or "System.Int16" or "System.Byte" => "int",
+            "long" or "int" or "short" or "byte" or "uint" or "System.Int64" or "System.Int32" or "System.Int16" or "System.Byte" or "System.UInt32" => "int",
             "float" or "double" or "decimal" or "System.Single" or "System.Double" or "System.Decimal" => "float",
             "bool" or "System.Boolean" => "bool",
             "System.DateTime" or "System.DateTimeOffset" => "datetime",

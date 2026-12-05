@@ -139,6 +139,7 @@ public sealed class AcidTransactionCapabilityTests
     private static async Task ResetScenarioAsync(IDocumentSession session, CancellationToken ct)
     {
         await session.ExecuteSqlAsync(
+            "DEFINE TABLE IF NOT EXISTS purchased TYPE RELATION; " +
             "DELETE purchased; DELETE `order`; DELETE product; DELETE customer;",
             null,
             ct);

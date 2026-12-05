@@ -65,6 +65,14 @@ public class DatabasePerTenantTests
             await sessionA.SaveChangesAsync();
         }
 
+        // Database-per-tenant initialization intentionally does not provision
+        // schema for each tenant. Create the mapped physical table in tenant-b
+        // without inserting data, then prove tenant-a data does not leak there.
+        await using (var schemaB = await store.WithTenant("tenant-b").OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None }))
+        {
+            await schemaB.ExecuteSqlAsync("DEFINE TABLE IF NOT EXISTS person SCHEMALESS;");
+        }
+
         // Query tenant-b — should be empty (separate database)
         await using (var queryB = await store.WithTenant("tenant-b").QuerySessionAsync())
         {

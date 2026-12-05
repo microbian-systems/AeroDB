@@ -1,4 +1,6 @@
 using AeroDB.Sable;
+using System.Buffers;
+using Dahomey.Cbor;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 using SurrealDb.Net;
@@ -170,8 +172,29 @@ public sealed class VaultSaveBoundaryRegressionTests
         var provider = Substitute.For<ISurrealDbSession>();
         provider.RawQuery(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(),
                 Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new SurrealDbResponse([])));
+            .Returns(Task.FromResult(SuccessfulWriteResponse()));
         return provider;
+    }
+
+    private static SurrealDbResponse SuccessfulWriteResponse()
+    {
+        var options = SurrealDb.Net.Internals.Cbor.SurrealDbCborOptions.GetCborSerializerOptions(null);
+        var envelope = new Dictionary<string, object?>
+        {
+            ["status"] = "OK",
+            ["time"] = "1ns",
+            ["result"] = new[]
+            {
+                new Dictionary<string, object?>
+                {
+                    ["id"] = RecordId.From("system", "successful-write")
+                }
+            }
+        };
+        var bytes = new ArrayBufferWriter<byte>();
+        Cbor.Serialize(envelope, bytes, options);
+        var result = Cbor.Deserialize<ISurrealDbResult>(bytes.WrittenSpan, options);
+        return new SurrealDbResponse(new List<ISurrealDbResult> { result });
     }
 
     private class CommitObserver : DocumentSessionListenerBase

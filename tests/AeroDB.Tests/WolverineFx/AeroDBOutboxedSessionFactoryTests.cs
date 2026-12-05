@@ -622,8 +622,8 @@ public class AeroDBTenantedOutboxedSessionFactoryTests
         var previousTransaction = context.Transaction;
         context.SetEnvelope(new Envelope { Id = Guid.NewGuid(), WasPersistedInInbox = true });
         var queueFailure = new IOException("synthetic incoming queue failure");
-        pairs.PairCreated = pair => pair.Session.When(session => session.QueueSqlCommand(
-            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<object[]>())).Do(_ => throw queueFailure);
+        pairs.PairCreated = pair => pair.Session.When(session => session.QueueRecordMutation(
+            Arg.Any<ValidatedRecordMutation>())).Do(_ => throw queueFailure);
 
         var observed = await Should.ThrowAsync<IOException>(() => factory.OpenSessionAsync(context));
 
@@ -650,10 +650,10 @@ public class AeroDBTenantedOutboxedSessionFactoryTests
         context.Storage.ShouldBeSameAs(pair.MessageStore);
         context.Transaction.ShouldBeOfType<AeroDBEnvelopeTransaction>();
         await context.Transaction.PersistOutgoingAsync(envelope);
-        pair.Session.Received(1).QueueSqlCommand(
-            "{database}",
-            Arg.Is<string>(sql => sql.Contains("wolverine_outgoing_envelopes")),
-            Arg.Any<object[]>());
+        pair.Session.Received(1).QueueRecordMutation(
+            Arg.Is<ValidatedRecordMutation>(mutation =>
+                mutation.Kind == ValidatedRecordMutationKind.Create &&
+                mutation.Target.Table == "wolverine_outgoing_envelopes"));
         listener.ShouldNotBeNull();
         pairs.Created.ContainsKey("beta").ShouldBeFalse();
     }

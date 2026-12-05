@@ -20,10 +20,16 @@ public class DocumentStore : IDocumentStore, ISessionFactory
     private readonly SemaphoreSlim _initializationGate = new(1, 1);
     private int _initialized; // 0 = uninitialized, 1 = initializing, 2 = initialized (Interlocked-atomic)
     private bool _disposed;
+    private readonly SystemAuthenticationScope _systemAuthenticationScope;
+    private readonly ScopedSystemCredentials? _scopedSystemCredentials;
 
     public DocumentStore(StoreOptions options)
     {
+        ArgumentNullException.ThrowIfNull(options);
         Options = options;
+        _systemAuthenticationScope = options.SystemAuthenticationScope;
+        if (_systemAuthenticationScope != SystemAuthenticationScope.Root)
+            _scopedSystemCredentials = new ScopedSystemCredentials(options);
         _logger = options.LoggerFactory?.CreateLogger<DocumentStore>()
             ?? NullLogger<DocumentStore>.Instance;
     }
@@ -55,6 +61,8 @@ public class DocumentStore : IDocumentStore, ISessionFactory
 
     public async Task InitializeAsync(CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
+        ValidateSystemAuthentication(Options.Namespace, Options.Database);
         // Fast path: already fully initialized
         if (Volatile.Read(ref _initialized) == 2) return;
 
@@ -67,6 +75,10 @@ public class DocumentStore : IDocumentStore, ISessionFactory
             Interlocked.Exchange(ref _initialized, 1);
             try
             {
+
+        ct.ThrowIfCancellationRequested();
+        var systemSignIn = ValidateSystemAuthentication(Options.Namespace, Options.Database);
+        var recordSignIn = CreateRecordAccessSignIn(Options.Namespace, Options.Database);
 
         // DatabasePerTenant: skip connecting to a default database;
         // each tenant gets its own database on first session creation.
@@ -115,41 +127,54 @@ public class DocumentStore : IDocumentStore, ISessionFactory
             return;
         }
 
-        var ns = Options.Namespace ?? "test";
-        var db = Options.Database ?? "test";
+        var ns = systemSignIn?.Namespace ?? Options.Namespace ?? "test";
+        var db = systemSignIn?.Database ?? Options.Database ?? "test";
 
-        _logger.LogInformation("Initializing AeroDB.Sable store: Endpoint={Endpoint}, ns={Namespace}, db={Database}",
-            Options.Endpoint, ns, db);
+        if (systemSignIn is null)
+            _logger.LogInformation("Initializing AeroDB.Sable store: Endpoint={Endpoint}, ns={Namespace}, db={Database}",
+                Options.Endpoint, ns, db);
+        else
+            _logger.LogInformation("Initializing scoped AeroDB.Sable store.");
 
-        if (Options.ClientFactory is not null)
+        try
         {
-            _client = Options.ClientFactory();
+        var clientFactory = systemSignIn is null ? Options.ClientFactory : systemSignIn.ClientFactory;
+        if (clientFactory is not null)
+        {
+            _client = clientFactory();
             AeroDBCborOptions.ConfigureClient(_client);
             await _client.Connect(ct).ConfigureAwait(false);
+            if (systemSignIn is not null)
+                await SignInSystemAsync(_client, systemSignIn, ct).ConfigureAwait(false);
+            if (recordSignIn is not null)
+                await SignInRecordAsync(_client, recordSignIn, ct).ConfigureAwait(false);
             await _client.Use(ns, db, ct).ConfigureAwait(false);
         }
         else
         {
-            var endpoint = Options.Endpoint;
+            var endpoint = systemSignIn?.Endpoint ?? Options.Endpoint;
             var surrealOptionsBuilder = new SurrealDbOptionsBuilder()
                 .WithEndpoint(endpoint)
                 .WithNamespace(ns)
                 .WithDatabase(db);
 
-            if (!string.IsNullOrWhiteSpace(Options.Username))
+            if (recordSignIn is null && !string.IsNullOrWhiteSpace(systemSignIn?.Username ?? Options.Username))
             {
-                surrealOptionsBuilder.WithUsername(Options.Username);
+                surrealOptionsBuilder.WithUsername(systemSignIn?.Username ?? Options.Username);
             }
 
-            if (!string.IsNullOrWhiteSpace(Options.Password))
+            if (recordSignIn is null && !string.IsNullOrWhiteSpace(systemSignIn?.Password ?? Options.Password))
             {
-                surrealOptionsBuilder.WithPassword(Options.Password);
+                surrealOptionsBuilder.WithPassword(systemSignIn?.Password ?? Options.Password);
             }
 
-            if (!string.IsNullOrWhiteSpace(Options.Token))
+            if (systemSignIn is null && recordSignIn is null && !string.IsNullOrWhiteSpace(Options.Token))
             {
                 surrealOptionsBuilder.WithToken(Options.Token);
             }
+
+            if (systemSignIn is not null)
+                surrealOptionsBuilder.WithAuthLevel(systemSignIn.Scope.ToString());
 
             var surrealOptions = surrealOptionsBuilder.Build();
 
@@ -157,7 +182,20 @@ public class DocumentStore : IDocumentStore, ISessionFactory
                 surrealOptions,
                 configureCborOptions: AeroDBCborOptions.Configure);
             await _client.Connect(ct).ConfigureAwait(false);
+            if (recordSignIn is not null)
+                await SignInRecordAsync(_client, recordSignIn, ct).ConfigureAwait(false);
             await _client.Use(ns, db, ct).ConfigureAwait(false);
+        }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch when (systemSignIn is not null)
+        {
+            // SDK errors can contain credential payloads. Do not retain an inner
+            // exception or retry under a broader authentication mode.
+            throw new InvalidOperationException("Scoped system authentication failed.");
         }
 
         // Populate advanced SDK access
@@ -186,6 +224,7 @@ public class DocumentStore : IDocumentStore, ISessionFactory
         // Apply global document policies to all registered mappings
         ApplyPolicies();
         Options.Schema.ResolveRelationships();
+        ValidateSystemAuthentication(Options.Namespace, Options.Database);
         EncryptionMappingValidator.Validate(Options);
 
         var schemaManager = new SchemaManager(Options.LoggerFactory);
@@ -534,9 +573,11 @@ public class DocumentStore : IDocumentStore, ISessionFactory
                 }
                 catch (Exception cleanupException)
                 {
-                    _logger.LogWarning(
-                        cleanupException,
-                        "Failed to fully dispose AeroDB resources after initialization failure");
+                    if (_scopedSystemCredentials is not null)
+                        _logger.LogWarning("Failed to dispose scoped AeroDB resources after initialization failure.");
+                    else
+                        _logger.LogWarning(cleanupException,
+                            "Failed to fully dispose AeroDB resources after initialization failure");
                 }
 
                 // Reset on failure so this store instance can be retried.
@@ -757,6 +798,59 @@ public class DocumentStore : IDocumentStore, ISessionFactory
         ArgumentException.ThrowIfNullOrWhiteSpace(ns);
         ArgumentException.ThrowIfNullOrWhiteSpace(db);
 
+        ct.ThrowIfCancellationRequested();
+        var systemSignIn = ValidateSystemAuthentication(ns, db);
+        if (systemSignIn is not null)
+        {
+            ISurrealDbSession? child = null;
+            try
+            {
+                // Explicit scoped credentials always replace inherited authority.
+                child = await client.CreateSession(ct).ConfigureAwait(false);
+                await SignInSystemAsync(child, systemSignIn, ct).ConfigureAwait(false);
+                await child.Use(ns, db, ct).ConfigureAwait(false);
+                return child;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                await DisposeScopedChildAsync(child).ConfigureAwait(false);
+                throw;
+            }
+            catch
+            {
+                await DisposeScopedChildAsync(child).ConfigureAwait(false);
+                throw new InvalidOperationException("Scoped system authentication failed.");
+            }
+        }
+
+        var recordSignIn = CreateRecordAccessSignIn(ns, db);
+        if (recordSignIn is not null)
+        {
+            // A raw child is anonymous even when its parent is authenticated.
+            // Never inherit a supplied parent's wider authority or session state.
+            var child = await client.CreateSession(ct).ConfigureAwait(false);
+            try
+            {
+                await SignInRecordAsync(child, recordSignIn, ct).ConfigureAwait(false);
+                await child.Use(ns, db, ct).ConfigureAwait(false);
+                return child;
+            }
+            catch
+            {
+                try
+                {
+                    await child.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Cleanup must not replace cancellation or expose an SDK
+                    // exception in place of the redacted authentication failure.
+                    _logger.LogWarning("Record-access child session cleanup failed.");
+                }
+                throw;
+            }
+        }
+
         if (client is ISurrealDbSession authenticatedParent)
         {
             var fork = await authenticatedParent.ForkSession(ct).ConfigureAwait(false);
@@ -809,6 +903,142 @@ public class DocumentStore : IDocumentStore, ISessionFactory
             if (session is not null)
                 await session.DisposeAsync().ConfigureAwait(false);
             throw;
+        }
+    }
+
+    private ScopedSystemCredentials? ValidateSystemAuthentication(string? ns, string? db)
+    {
+        if (_systemAuthenticationScope == SystemAuthenticationScope.Root)
+        {
+            if (Options.SystemAuthenticationScope != SystemAuthenticationScope.Root)
+                throw InvalidSystemConfiguration();
+            return null;
+        }
+
+        var credentials = _scopedSystemCredentials!;
+        if (credentials.Scope is not (SystemAuthenticationScope.Namespace or SystemAuthenticationScope.Database)
+            || string.IsNullOrWhiteSpace(credentials.Endpoint)
+            || string.IsNullOrWhiteSpace(credentials.Namespace)
+            || string.IsNullOrWhiteSpace(credentials.Database)
+            || string.IsNullOrWhiteSpace(credentials.Username)
+            || string.IsNullOrWhiteSpace(credentials.Password)
+            || credentials.HasConflictingAuthentication
+            || credentials.TenancyStyle == TenancyStyle.DatabasePerTenant
+            || Options.SystemAuthenticationScope != credentials.Scope
+            || !string.Equals(Options.Endpoint, credentials.Endpoint, StringComparison.Ordinal)
+            || !string.Equals(Options.Namespace, credentials.Namespace, StringComparison.Ordinal)
+            || !string.Equals(Options.Database, credentials.Database, StringComparison.Ordinal)
+            || !string.Equals(Options.Username, credentials.Username, StringComparison.Ordinal)
+            || !string.Equals(Options.Password, credentials.Password, StringComparison.Ordinal)
+            || Options.Token is not null || Options.RecordAccess is not null
+            || Options.TenancyStyle != credentials.TenancyStyle
+            || !ReferenceEquals(Options.ClientFactory, credentials.ClientFactory)
+            || !string.Equals(ns, credentials.Namespace, StringComparison.Ordinal)
+            || string.IsNullOrWhiteSpace(db)
+            || (credentials.Scope == SystemAuthenticationScope.Database
+                && (!string.Equals(db, credentials.Database, StringComparison.Ordinal)
+                    || Options.Schema.AutoCreateDatabases
+                    || Options.Schema.Mappings.Values.Any(mapping => mapping.SchemaName is { } schema
+                        && !string.Equals(schema, credentials.Database, StringComparison.Ordinal))
+                    || Options.Views.Configurations.Any(view => view.Definition.SchemaName is { } schema
+                        && !string.Equals(schema, credentials.Database, StringComparison.Ordinal)))))
+        {
+            throw InvalidSystemConfiguration();
+        }
+
+        return credentials;
+    }
+
+    private static InvalidOperationException InvalidSystemConfiguration() =>
+        new("Scoped system authentication configuration is invalid or was changed after store construction.");
+
+    private static async Task SignInSystemAsync(
+        ISurrealDbSharedMethods client, ScopedSystemCredentials credentials, CancellationToken ct)
+    {
+        if (credentials.Scope == SystemAuthenticationScope.Database)
+            await client.SignIn(new DatabaseAuth
+            {
+                Namespace = credentials.Namespace!, Database = credentials.Database!,
+                Username = credentials.Username!, Password = credentials.Password!
+            }, ct).ConfigureAwait(false);
+        else
+            await client.SignIn(new NamespaceAuth
+            {
+                Namespace = credentials.Namespace!,
+                Username = credentials.Username!, Password = credentials.Password!
+            }, ct).ConfigureAwait(false);
+    }
+
+    private async ValueTask DisposeScopedChildAsync(ISurrealDbSession? child)
+    {
+        if (child is null) return;
+        try { await child.DisposeAsync().ConfigureAwait(false); }
+        catch { _logger.LogWarning("Scoped system child session cleanup failed."); }
+    }
+
+    // A private class deliberately has no value-printing record ToString: the
+    // snapshot contains credentials and must never become diagnostic payload.
+    private sealed class ScopedSystemCredentials(StoreOptions options)
+    {
+        public SystemAuthenticationScope Scope { get; } = options.SystemAuthenticationScope;
+        public string Endpoint { get; } = options.Endpoint;
+        public string? Namespace { get; } = options.Namespace;
+        public string? Database { get; } = options.Database;
+        public string? Username { get; } = options.Username;
+        public string? Password { get; } = options.Password;
+        public bool HasConflictingAuthentication { get; } = options.Token is not null || options.RecordAccess is not null;
+        public TenancyStyle TenancyStyle { get; } = options.TenancyStyle;
+        public Func<ISurrealDbClient>? ClientFactory { get; } = options.ClientFactory;
+    }
+
+    private RecordAccessSignIn? CreateRecordAccessSignIn(string? ns, string? db)
+    {
+        if (Options.RecordAccess is not { } credentials)
+            return null;
+
+        if (string.IsNullOrWhiteSpace(Options.Endpoint)
+            || string.IsNullOrWhiteSpace(Options.Namespace)
+            || string.IsNullOrWhiteSpace(Options.Database)
+            || string.IsNullOrWhiteSpace(credentials.Access)
+            || string.IsNullOrWhiteSpace(credentials.Username)
+            || string.IsNullOrWhiteSpace(credentials.Password)
+            || Options.Username is not null
+            || Options.Password is not null
+            || Options.Token is not null
+            || Options.TenancyStyle == TenancyStyle.DatabasePerTenant
+            || !string.Equals(ns, Options.Namespace, StringComparison.Ordinal)
+            || !string.Equals(db, Options.Database, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("Record-access authentication configuration is invalid.");
+        }
+
+        return new RecordAccessSignIn
+        {
+            Namespace = Options.Namespace,
+            Database = Options.Database,
+            Access = credentials.Access,
+            Username = credentials.Username,
+            Password = credentials.Password
+        };
+    }
+
+    private static async Task SignInRecordAsync(
+        ISurrealDbSharedMethods client,
+        RecordAccessSignIn credentials,
+        CancellationToken ct)
+    {
+        try
+        {
+            // The SDK handles the returned database token. Do not retain or log it.
+            await client.SignIn(credentials, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            throw new InvalidOperationException("Record-access authentication failed.");
         }
     }
 

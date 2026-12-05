@@ -197,7 +197,8 @@ public class AeroDBTenantStorePairCacheTests
             NullLogger<AeroDBMessageStore>.Instance,
             loggerFactory: null,
             storeOptions: null,
-            ownsClient: false);
+            ownsClient: false,
+            storeIdentity: location.PhysicalIdentity);
         var pair = new AeroDBTenantStorePair(location, documentStore, messageStore);
 
         await pair.DisposeAsync();
