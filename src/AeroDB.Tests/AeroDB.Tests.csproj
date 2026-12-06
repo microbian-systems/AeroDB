@@ -11,7 +11,7 @@
     <ProjectReference Include="..\..\surrealdb.net\SurrealDb.Embedded.InMemory\SurrealDb.Embedded.InMemory.csproj" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="TUnit" VersionOverride="1.39.0" />
+    <PackageReference Include="TUnit" VersionOverride="1.90.6" />
     <PackageReference Include="Shouldly" VersionOverride="4.3.0" />
     <PackageReference Include="Bogus" VersionOverride="35.6.5" />
   </ItemGroup>
