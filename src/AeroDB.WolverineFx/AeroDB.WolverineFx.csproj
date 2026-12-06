@@ -11,7 +11,7 @@
     </ItemGroup>
     <ItemGroup>
         <ProjectReference Include="..\AeroDB.Sable\AeroDB.Sable.csproj" />
-        <ProjectReference Include="..\..\surrealdb.net\SurrealDb.Net\SurrealDb.Net.csproj" />
+        <PackageReference Include="SurrealDb.Net" />
     </ItemGroup>
     <ItemGroup>
     <PackageReference Include="Dahomey.Cbor" />

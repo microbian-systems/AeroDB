@@ -14,7 +14,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\AeroDB.Sable\AeroDB.Sable.csproj" />
     <ProjectReference Include="..\..\src\AeroDB.Reactive\AeroDB.Reactive.csproj" />
-    <ProjectReference Include="..\..\surrealdb.net\SurrealDb.Embedded.InMemory\SurrealDb.Embedded.InMemory.csproj" />
-    <ProjectReference Include="..\..\surrealdb.net\SurrealDb.Net\SurrealDb.Net.csproj" />
+    <PackageReference Include="SurrealDb.Embedded.InMemory" Version="1.0.1" />
+    <PackageReference Include="SurrealDb.Net" Version="1.0.1" />
   </ItemGroup>
 </Project>

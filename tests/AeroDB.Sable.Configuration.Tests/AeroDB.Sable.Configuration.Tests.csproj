@@ -10,7 +10,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\AeroDB.Sable.Configuration\AeroDB.Sable.Configuration.csproj" />
-    <ProjectReference Include="..\..\surrealdb.net\SurrealDb.Embedded.SurrealKv\SurrealDb.Embedded.SurrealKv.csproj" />
+    <PackageReference Include="SurrealDb.Embedded.SurrealKv" Version="1.0.1" />
   </ItemGroup>
 
   <ItemGroup>
