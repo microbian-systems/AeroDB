@@ -16,6 +16,6 @@
   <ItemGroup>
     <PackageReference Include="AeroDB.Sable" Version="$(SableTestPackageVersion)" />
     <PackageReference Include="Shouldly" Version="4.3.0" />
-    <PackageReference Include="TUnit" Version="1.39.0" />
+    <PackageReference Include="TUnit" Version="1.90.6" />
   </ItemGroup>
 </Project>

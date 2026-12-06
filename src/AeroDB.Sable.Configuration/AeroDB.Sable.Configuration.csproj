@@ -17,7 +17,7 @@
   <ItemGroup>
     <PackageReference Include="Dahomey.Cbor" />
     <PackageReference Include="Microsoft.Extensions.Configuration" />
-    <PackageReference Include="Microsoft.Extensions.Configuration.Abstractions" VersionOverride="10.0.9" />
+    <PackageReference Include="Microsoft.Extensions.Configuration.Abstractions" VersionOverride="10.0.15" />
   </ItemGroup>
 
   <ItemGroup>
