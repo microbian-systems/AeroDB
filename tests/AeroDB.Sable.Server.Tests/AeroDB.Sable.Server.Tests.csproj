@@ -20,6 +20,6 @@
                       ReferenceOutputAssembly="false"
                       PrivateAssets="all" />
     <ProjectReference Include="..\..\src\AeroDB.WolverineFx\AeroDB.WolverineFx.csproj" />
-    <ProjectReference Include="..\..\surrealdb.net\SurrealDb.Net\SurrealDb.Net.csproj" />
+    <PackageReference Include="SurrealDb.Net" Version="1.0.1" />
   </ItemGroup>
 </Project>

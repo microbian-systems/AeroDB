@@ -14,8 +14,8 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\AeroDB.Sable\AeroDB.Sable.csproj" />
     <ProjectReference Include="..\..\src\AeroDB.AspNetIdentity\AeroDB.AspNetIdentity.csproj" />
-    <ProjectReference Include="..\..\surrealdb.net\SurrealDb.Net\SurrealDb.Net.csproj" />
-    <ProjectReference Include="..\..\surrealdb.net\SurrealDb.Embedded.InMemory\SurrealDb.Embedded.InMemory.csproj" />
+    <PackageReference Include="SurrealDb.Net" Version="1.0.1" />
+    <PackageReference Include="SurrealDb.Embedded.InMemory" Version="1.0.1" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\AeroDB.SourceGenerators\AeroDB.SourceGenerators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="true">

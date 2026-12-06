@@ -156,6 +156,10 @@
     <PackageVersion Include="ZiggyCreatures.FusionCache.Backplane.StackExchangeRedis" Version="2.10.0" />
     <PackageVersion Include="ZiggyCreatures.FusionCache.OpenTelemetry" Version="2.10.0" />
     <PackageVersion Include="ZiggyCreatures.FusionCache.Serialization.SystemTextJson" Version="2.10.0" />
+    <PackageVersion Include="SurrealDb.Net" Version="1.0.1" />
+    <PackageVersion Include="SurrealDb.Reactive" Version="1.0.1" />
+    <PackageVersion Include="SurrealDb.Embedded.InMemory" Version="1.0.1" />
+    <PackageVersion Include="SurrealDb.Embedded.SurrealKv" Version="1.0.1" />
   </ItemGroup>
 </Project>
 <!-- https://devblogs.microsoft.com/dotnet/introducing-central-package-management/  -->

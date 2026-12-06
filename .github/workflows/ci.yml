@@ -20,9 +20,6 @@ jobs:
       matrix:
         surrealdb-version: ['3.2.5', '3.3.0']
     env:
-      CARGO_BUILD_JOBS: '2'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
       AeroDB_TEST_ENDPOINT: ws://127.0.0.1:8000/rpc
       AeroDB_TEST_NS: aerodb_ci_integration
       AeroDB_TEST_DB: integration
@@ -30,46 +27,12 @@ jobs:
       AERODB_SERVER_TEST_NAMESPACE: aerodb_ci_server
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
           global-json-file: global.json
-
-      - name: Setup Rust for the pinned embedded driver
-        uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
-        with:
-          toolchain: 1.94.0
-
-      - name: Cache native build dependencies
-        id: native-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            surrealdb.net/rust-embedded/target
-          key: ${{ runner.os }}-surreal-native-rust-1.94-debug0-v1-${{ hashFiles('surrealdb.net/rust-embedded/Cargo.lock', 'surrealdb.net/rust-embedded/**/Cargo.toml', 'surrealdb.net/rust-embedded/**/*.rs') }}
-
-      - name: Build embedded native libraries
-        working-directory: surrealdb.net/rust-embedded
-        run: |
-          cargo build --locked --package surreal_memory --package surreal_surrealkv
-          test -s target/debug/libsurreal_memory.so
-          test -s target/debug/libsurreal_surrealkv.so
-
-      - name: Save successful native build before running .NET tests
-        if: steps.native-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            surrealdb.net/rust-embedded/target
-          key: ${{ steps.native-cache.outputs.cache-primary-key }}
 
       - name: Restore
         run: dotnet restore src/AeroDB.slnx

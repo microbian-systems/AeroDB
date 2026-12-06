@@ -14,7 +14,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\AeroDB.Sable\AeroDB.Sable.csproj" />
-    <ProjectReference Include="..\..\surrealdb.net\SurrealDb.Embedded.SurrealKv\SurrealDb.Embedded.SurrealKv.csproj" />
+    <PackageReference Include="SurrealDb.Embedded.SurrealKv" Version="1.0.1" />
     <ProjectReference Include="..\AeroDB.Samples.Shared\AeroDB.Samples.Shared.csproj" />
   </ItemGroup>
 </Project>
