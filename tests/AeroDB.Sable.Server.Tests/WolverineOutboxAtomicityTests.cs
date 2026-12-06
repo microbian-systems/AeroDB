@@ -1,10 +1,18 @@
 using System.Diagnostics;
 using AeroDB.WolverineFx;
+using JasperFx.CodeGeneration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
+using NSubstitute;
+using SurrealDb.Net;
 using SurrealDb.Net.Models.Response;
 using Wolverine;
 using Wolverine.Persistence.Durability;
+using Wolverine.Runtime;
 using Wolverine.Runtime.Agents;
+using Wolverine.Runtime.Handlers;
+using Wolverine.Transports.Tcp;
 
 namespace AeroDB.Sable.Server.Tests;
 
@@ -31,13 +39,14 @@ public sealed class WolverineOutboxAtomicityTests
         node.Capabilities.Add(new Uri("loopback://authority-capability"));
         node.ActiveAgents.Add(new Uri("loopback://authority-agent"));
 
-        await messages.PersistAsync(node, ct);
+        var assigned = await messages.PersistAsync(node, ct);
+        assigned.ShouldBeGreaterThan(0);
 
         var loaded = await messages.LoadAllNodesAsync(ct);
         loaded.Count.ShouldBe(1);
         var restored = loaded.Single();
         restored.NodeId.ShouldBe(node.NodeId);
-        restored.AssignedNodeNumber.ShouldBe(88);
+        restored.AssignedNodeNumber.ShouldBe(assigned);
         restored.Description.ShouldBe(node.Description);
         restored.ControlUri.ShouldBe(node.ControlUri);
         restored.Version.ShouldBe(node.Version);
@@ -569,6 +578,138 @@ public sealed class WolverineOutboxAtomicityTests
         (await CountAsync(store, "outbox_business", ct)).ShouldBe(0);
     }
 
+    [Test]
+    public async Task Root_outboxed_factory_commits_main_business_data_and_outgoing_envelope_together_without_writing_a_tenant_store(
+        CancellationToken ct)
+    {
+        await using var fixture = await IsolatedSurrealFixture.StartAsync(ct);
+        await using var rootStore = await fixture.CreateStoreAsync("aero", "main", ct);
+        await using var tenantStore = await fixture.CreateStoreAsync("ca_customer", "customer-42", ct);
+        await using var rootMessages = await CreateBorrowedMessageStoreAsync(rootStore);
+        await using var tenantMessages = await CreateBorrowedMessageStoreAsync(tenantStore);
+        var factory = CreateRootFactory(rootStore, rootMessages);
+        var context = RootContext();
+        var envelope = CreateEnvelope();
+
+        await using (var session = await factory.OpenSessionAsync(context, ct))
+        {
+            var transaction = context.Transaction
+                ?? throw new InvalidOperationException("The ROOT factory did not enlist an outbox transaction.");
+            await transaction.PersistOutgoingAsync(envelope);
+            session.QueueSqlCommand(
+                "{database}",
+                "CREATE type::record(\"outbox_business\", $p0) CONTENT { committed: true };",
+                "root-commit-proof");
+            await session.SaveChangesAsync(ct);
+        }
+
+        envelope.WasPersistedInOutbox.ShouldBeTrue();
+        (await CountAsync(rootStore, "outbox_business", ct)).ShouldBe(1);
+        (await rootMessages.AllOutgoingAsync()).ShouldHaveSingleItem().Id.ShouldBe(envelope.Id);
+        (await CountAsync(tenantStore, "outbox_business", ct)).ShouldBe(0);
+        (await tenantMessages.AllOutgoingAsync()).ShouldBeEmpty();
+    }
+
+    [Test]
+    public async Task Root_outboxed_factory_rolls_back_main_business_data_and_outgoing_envelope_together(
+        CancellationToken ct)
+    {
+        await using var fixture = await IsolatedSurrealFixture.StartAsync(ct);
+        await using var rootStore = await fixture.CreateStoreAsync("aero", "main", ct);
+        await using var rootMessages = await CreateBorrowedMessageStoreAsync(rootStore);
+        var factory = CreateRootFactory(rootStore, rootMessages);
+        var context = RootContext();
+        var envelope = CreateEnvelope();
+
+        await using (var session = await factory.OpenSessionAsync(context, ct))
+        await using (var databaseTransaction = await session.BeginTransactionAsync(ct))
+        {
+            var transaction = context.Transaction
+                ?? throw new InvalidOperationException("The ROOT factory did not enlist an outbox transaction.");
+            await transaction.PersistOutgoingAsync(envelope);
+            session.QueueSqlCommand(
+                "{database}",
+                "CREATE type::record(\"outbox_business\", $p0) CONTENT { committed: true };",
+                "root-rollback-proof");
+            await session.SaveChangesAsync(ct);
+            await databaseTransaction.RollbackAsync(ct);
+        }
+
+        envelope.WasPersistedInOutbox.ShouldBeFalse();
+        (await CountAsync(rootStore, "outbox_business", ct)).ShouldBe(0);
+        (await rootMessages.AllOutgoingAsync()).ShouldBeEmpty();
+    }
+
+    [Test]
+    public async Task Root_outboxed_factory_recovers_its_committed_envelope_from_the_composite_main_store_after_a_runtime_restart(
+        CancellationToken ct)
+    {
+        await using var fixture = await IsolatedSurrealFixture.StartAsync(ct);
+        await using var tenantStore = await fixture.CreateStoreAsync("ca_customer", "customer-42", ct);
+        await using var tenantMessages = await CreateBorrowedMessageStoreAsync(tenantStore);
+        var expected = new RootRecoveryMessage(Guid.NewGuid());
+        var receipt = RootRecoveryHandler.Reset();
+        var recoveryPort = IsolatedSurrealFixture.GetAvailableLoopbackPort();
+
+        await using (var firstRootStore = await fixture.CreateStoreAsync("aero", "main", ct))
+        {
+            var firstHost = await StartCompositeHostAsync(firstRootStore, recoveryPort, receiveRecoveryMessage: false, ct);
+            try
+            {
+                var factory = firstHost.Services.GetRequiredService<IAeroDBRootOutboxedSessionFactory>();
+                var context = new MessageContext(firstHost.Services.GetRequiredService<IWolverineRuntime>());
+
+                await using (var session = await factory.OpenSessionAsync(context, ct))
+                {
+                    await context.PublishAsync(expected);
+                    await session.SaveChangesAsync(ct);
+                }
+
+                var pending = await firstHost.Services
+                    .GetRequiredService<AeroDBCompositeMainMessageStore>()
+                    .Inner
+                    .AllOutgoingAsync();
+                var pendingEnvelope = pending.ShouldHaveSingleItem();
+                pendingEnvelope.Destination.ShouldBe(new Uri($"tcp://127.0.0.1:{recoveryPort}/"));
+                System.Text.Encoding.UTF8.GetString(pendingEnvelope.Data!)
+                    .ShouldContain(expected.OperationId.ToString("D"));
+                receipt.IsCompleted.ShouldBeFalse(
+                    "The ROOT outbox message targets an unused loopback port until after the first runtime stops.");
+            }
+            finally
+            {
+                await firstHost.StopAsync(CancellationToken.None);
+                await ((IAsyncDisposable)firstHost).DisposeAsync();
+            }
+        }
+
+        await using (var restartedRootStore = await fixture.CreateStoreAsync("aero", "main", ct))
+        {
+            var restartedHost = await StartCompositeHostAsync(restartedRootStore, recoveryPort, receiveRecoveryMessage: true, ct);
+            try
+            {
+                var delivered = await receipt.WaitAsync(TimeSpan.FromSeconds(15), ct);
+                delivered.OperationId.ShouldBe(expected.OperationId);
+
+                var mainStore = restartedHost.Services
+                    .GetRequiredService<AeroDBCompositeMainMessageStore>()
+                    .Inner;
+                await WaitUntilAsync(
+                    async _ => (await mainStore.AllOutgoingAsync()).Count == 0,
+                    ct);
+                var remaining = await mainStore.AllOutgoingAsync();
+                remaining.ShouldBeEmpty();
+            }
+            finally
+            {
+                await restartedHost.StopAsync(CancellationToken.None);
+                await ((IAsyncDisposable)restartedHost).DisposeAsync();
+            }
+        }
+
+        (await tenantMessages.AllOutgoingAsync()).ShouldBeEmpty();
+    }
+
     private static async Task<AeroDBMessageStore> CreateMessageStoreAsync(
         IDocumentStore store,
         Uri? storeIdentity = null)
@@ -582,6 +723,124 @@ public sealed class WolverineOutboxAtomicityTests
             storeIdentity: storeIdentity);
         await messageStore.InitializeSchemaAsync();
         return messageStore;
+    }
+
+    private static async Task<AeroDBMessageStore> CreateBorrowedMessageStoreAsync(IDocumentStore store)
+    {
+        var messageStore = new AeroDBMessageStore(
+            store.Client,
+            NullLogger<AeroDBMessageStore>.Instance,
+            loggerFactory: null,
+            storeOptions: store.Options,
+            ownsClient: false);
+        await messageStore.InitializeSchemaAsync();
+        return messageStore;
+    }
+
+    private static IAeroDBRootOutboxedSessionFactory CreateRootFactory(
+        IDocumentStore rootStore,
+        AeroDBMessageStore rootMessages) =>
+        new AeroDBRootOutboxedSessionFactory(
+            rootStore,
+            new AeroDBCompositeMainMessageStore(
+                rootMessages,
+                new AeroDBMainStoreIdentity(rootStore.Options.Namespace!, rootStore.Options.Database!)));
+
+    private static MessageContext RootContext()
+    {
+        var runtime = Substitute.For<IWolverineRuntime>();
+        runtime.Options.Returns(new WolverineOptions());
+        return new MessageContext(runtime);
+    }
+
+    private static async Task<IHost> StartCompositeHostAsync(
+        IDocumentStore rootStore,
+        int recoveryPort,
+        bool receiveRecoveryMessage,
+        CancellationToken ct)
+    {
+        var directory = Substitute.For<IAeroDBTenantStoreDirectory>();
+        directory.ListActiveAsync(Arg.Any<CancellationToken>())
+            .Returns(ValueTask.FromResult<IReadOnlyList<AeroDBTenantStoreLocation>>([]));
+        var documents = Substitute.For<IAeroDBTenantDocumentStoreFactory>();
+        var host = Host.CreateDefaultBuilder()
+            .ConfigureServices(services =>
+            {
+                services.AddSingleton(rootStore);
+                services.AddSingleton<ISurrealDbClient>(rootStore.Client);
+            })
+            .UseWolverine(options =>
+            {
+                options.RestoreV5Defaults();
+                options.CodeGeneration.TypeLoadMode = TypeLoadMode.Static;
+                options.Durability.Mode = DurabilityMode.Solo;
+                options.Discovery.DisableConventionalDiscovery();
+                options.PublishMessage<RootRecoveryMessage>()
+                    .ToServerAndPort("127.0.0.1", recoveryPort)
+                    .UseDurableOutbox();
+                if (receiveRecoveryMessage)
+                {
+                    options.ListenAtPort(recoveryPort);
+                    options.AddMessageHandler(new RootRecoveryHandler());
+                }
+                options.PersistMessagesWithAeroDBTenancy(directory, documents);
+            })
+            .Build();
+
+        try
+        {
+            await host.StartAsync(ct);
+            return host;
+        }
+        catch
+        {
+            await ((IAsyncDisposable)host).DisposeAsync();
+            throw;
+        }
+    }
+
+    private static async Task WaitUntilAsync(
+        Func<CancellationToken, Task<bool>> condition,
+        CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        while (!deadline.IsCancellationRequested)
+        {
+            if (await condition(deadline.Token))
+                return;
+
+            await Task.Delay(TimeSpan.FromMilliseconds(100), deadline.Token);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        throw new TimeoutException("The durable ROOT outbox did not settle after successful handler delivery.");
+    }
+
+    public sealed record RootRecoveryMessage(Guid OperationId);
+
+    public sealed class RootRecoveryHandler
+        : MessageHandler<RootRecoveryMessage>
+    {
+        private static TaskCompletionSource<RootRecoveryMessage> _receipt = NewReceipt();
+
+        public static Task<RootRecoveryMessage> Reset()
+        {
+            _receipt = NewReceipt();
+            return _receipt.Task;
+        }
+
+        protected override Task HandleAsync(
+            RootRecoveryMessage message,
+            MessageContext context,
+            CancellationToken cancellation)
+        {
+            _receipt.TrySetResult(message);
+            return Task.CompletedTask;
+        }
+
+        private static TaskCompletionSource<RootRecoveryMessage> NewReceipt() =>
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     private static Envelope CreateEnvelope(Guid? id = null) => new()
@@ -776,7 +1035,7 @@ public sealed class WolverineOutboxAtomicityTests
             return response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden;
         }
 
-        private static int GetAvailableLoopbackPort()
+        internal static int GetAvailableLoopbackPort()
         {
             var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
             listener.Start();

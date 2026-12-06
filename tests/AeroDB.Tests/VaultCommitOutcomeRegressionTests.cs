@@ -1,4 +1,6 @@
 using AeroDB.Sable;
+using System.Buffers;
+using Dahomey.Cbor;
 using Microsoft.Extensions.DependencyInjection;
 using NSubstitute;
 using SurrealDb.Net;
@@ -228,8 +230,29 @@ public sealed class VaultCommitOutcomeRegressionTests
         engine.Begin(Arg.Any<Guid?>(), Arg.Any<CancellationToken>()).Returns(Task.FromResult(Guid.NewGuid()));
         engine.RawQuery(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>>(),
                 Arg.Any<Guid?>(), Arg.Any<Guid?>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new SurrealDbResponse([])));
+            .Returns(Task.FromResult(SuccessfulWriteResponse()));
         return engine;
+    }
+
+    private static SurrealDbResponse SuccessfulWriteResponse()
+    {
+        var options = SurrealDb.Net.Internals.Cbor.SurrealDbCborOptions.GetCborSerializerOptions(null);
+        var envelope = new Dictionary<string, object?>
+        {
+            ["status"] = "OK",
+            ["time"] = "1ns",
+            ["result"] = new[]
+            {
+                new Dictionary<string, object?>
+                {
+                    ["id"] = RecordId.From("system", "successful-write")
+                }
+            }
+        };
+        var bytes = new ArrayBufferWriter<byte>();
+        Cbor.Serialize(envelope, bytes, options);
+        var result = Cbor.Deserialize<ISurrealDbResult>(bytes.WrittenSpan, options);
+        return new SurrealDbResponse(new List<ISurrealDbResult> { result });
     }
 
     [Test]

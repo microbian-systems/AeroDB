@@ -12,6 +12,9 @@ namespace AeroDB.Sable;
 
 public class SchemaManager
 {
+    private const string UnknownCustomFieldTypeMessage =
+        "A custom field definition without an explicit FieldType must match a generated field.";
+
     private readonly ILogger<SchemaManager> _logger;
 
     public SchemaManager(ILoggerFactory? loggerFactory = null)
@@ -41,12 +44,20 @@ public class SchemaManager
         var tableName = MetadataDispatch.GetTableName(typeof(T));
         _logger.LogDebug("Ensuring document schema for table {Table}", tableName);
         var schemaMode = typeof(T).IsSealed ? SchemaMode.Strict : SchemaMode.Flexible;
-        await session.RawQuery($"DEFINE TABLE {tableName} {GetSchemaSurql(schemaMode)};", null, ct).ConfigureAwait(false);
+        await ExecuteDocumentSchemaDefinitionAsync(
+            session,
+            $"DEFINE TABLE IF NOT EXISTS {tableName} {GetSchemaSurql(schemaMode)};",
+            $"define table '{tableName}'",
+            ct).ConfigureAwait(false);
 
         foreach (var (name, surrealType, isFlexible) in GetFieldSchemas(typeof(T), enumStorage: enumStorage))
         {
-            foreach (var fieldSurql in BuildFieldDefinitions(name, tableName, surrealType, isFlexible))
-                await session.RawQuery(fieldSurql, null, ct).ConfigureAwait(false);
+            foreach (var fieldSurql in BuildFieldDefinitions(name, tableName, surrealType, isFlexible, schemaMode))
+                await ExecuteDocumentSchemaDefinitionAsync(
+                    session,
+                    fieldSurql,
+                    $"define field '{name}' on table '{tableName}'",
+                    ct).ConfigureAwait(false);
         }
     }
 
@@ -59,12 +70,20 @@ public class SchemaManager
     {
         var tableName = MetadataDispatch.GetTableName(typeof(T));
         _logger.LogDebug("Ensuring document schema for table {Table} with mode {Mode}", tableName, mode);
-        await session.RawQuery($"DEFINE TABLE {tableName} {GetSchemaSurql(mode)};", null, ct).ConfigureAwait(false);
+        await ExecuteDocumentSchemaDefinitionAsync(
+            session,
+            $"DEFINE TABLE IF NOT EXISTS {tableName} {GetSchemaSurql(mode)};",
+            $"define table '{tableName}'",
+            ct).ConfigureAwait(false);
 
         foreach (var (name, surrealType, isFlexible) in GetFieldSchemas(typeof(T), enumStorage: enumStorage))
         {
-            foreach (var fieldSurql in BuildFieldDefinitions(name, tableName, surrealType, isFlexible))
-                await session.RawQuery(fieldSurql, null, ct).ConfigureAwait(false);
+            foreach (var fieldSurql in BuildFieldDefinitions(name, tableName, surrealType, isFlexible, mode))
+                await ExecuteDocumentSchemaDefinitionAsync(
+                    session,
+                    fieldSurql,
+                    $"define field '{name}' on table '{tableName}'",
+                    ct).ConfigureAwait(false);
         }
     }
 
@@ -142,14 +161,17 @@ public class SchemaManager
         string fieldName,
         string tableName,
         string surrealType,
-        bool isFlexible)
+        bool isFlexible,
+        SchemaMode tableMode)
     {
-        yield return $"DEFINE FIELD {fieldName} ON TABLE {tableName} TYPE {surrealType}{(isFlexible ? " FLEXIBLE" : string.Empty)};";
+        var supportsFlexibleFields = tableMode == SchemaMode.Strict;
+        var emitFlexible = isFlexible && supportsFlexibleFields;
+        yield return $"DEFINE FIELD IF NOT EXISTS {fieldName} ON TABLE {tableName} TYPE {surrealType}{(emitFlexible ? " FLEXIBLE" : string.Empty)};";
 
         // SurrealDB creates an implicit array item field for array<object>. In v3,
         // flexibility on the array field does not propagate to that item field, so
         // overwrite it explicitly to admit arbitrary properties in each embedded object.
-        if (isFlexible && surrealType.Contains("array<object>", StringComparison.Ordinal))
+        if (emitFlexible && surrealType.Contains("array<object>", StringComparison.Ordinal))
         {
             yield return $"DEFINE FIELD OVERWRITE {fieldName}.* ON TABLE {tableName} TYPE object FLEXIBLE;";
         }
@@ -363,6 +385,16 @@ public class SchemaManager
         throw new InvalidOperationException($"Failed to {operation}: {details}");
     }
 
+    private static async Task ExecuteDocumentSchemaDefinitionAsync(
+        ISurrealDbSession session,
+        string surql,
+        string operation,
+        CancellationToken ct)
+    {
+        var response = await session.RawQuery(surql, null, ct).ConfigureAwait(false);
+        ThrowIfSchemaQueryFailed(response, operation);
+    }
+
     /// <summary>
     /// Builds a DEFINE TABLE SurrealQL statement for an edge (relation) table.
     /// </summary>
@@ -458,7 +490,6 @@ public class SchemaManager
     {
         var tableName = MetadataDispatch.GetTableName(entityType, schemaOptions);
         _logger.LogDebug("Ensuring document schema for type {Type} with table {Table} and mode {Mode}", entityType.Name, tableName, mode);
-        await session.RawQuery($"DEFINE TABLE {tableName} {GetSchemaSurql(mode)};", null, ct).ConfigureAwait(false);
 
         var relationshipFieldNames = relationshipMappings?
             .Where(r => r.StorageKind != RelationshipStorageKind.ScalarForeignKey
@@ -466,10 +497,29 @@ public class SchemaManager
             .Select(r => r.ClrMemberName!)
             .ToHashSet(StringComparer.Ordinal);
 
-        foreach (var (name, surrealType, isFlexible) in GetFieldSchemas(entityType, schemaOptions, relationshipFieldNames, enumStorage))
+        var generatedFields = GetFieldSchemas(entityType, schemaOptions, relationshipFieldNames, enumStorage).ToArray();
+        var generatedFieldShapes = generatedFields.ToDictionary(
+            field => field.Name,
+            field => (field.SurrealType, field.IsFlexible),
+            StringComparer.Ordinal);
+
+        if (fieldDefinitions is { Count: > 0 })
+            ValidateCustomFieldDefinitions(fieldDefinitions, generatedFieldShapes);
+
+        await ExecuteDocumentSchemaDefinitionAsync(
+            session,
+            $"DEFINE TABLE IF NOT EXISTS {tableName} {GetSchemaSurql(mode)};",
+            $"define table '{tableName}'",
+            ct).ConfigureAwait(false);
+
+        foreach (var (name, surrealType, isFlexible) in generatedFields)
         {
-            foreach (var fieldSurql in BuildFieldDefinitions(name, tableName, surrealType, isFlexible))
-                await session.RawQuery(fieldSurql, null, ct).ConfigureAwait(false);
+            foreach (var fieldSurql in BuildFieldDefinitions(name, tableName, surrealType, isFlexible, mode))
+                await ExecuteDocumentSchemaDefinitionAsync(
+                    session,
+                    fieldSurql,
+                    $"define field '{name}' on table '{tableName}'",
+                    ct).ConfigureAwait(false);
         }
 
         if (schemaOptions is not null)
@@ -503,7 +553,7 @@ public class SchemaManager
         // Emit custom field definitions (assertions, defaults, permissions)
         if (fieldDefinitions is { Count: > 0 })
         {
-            await EnsureFieldDefinitionsAsync(session, tableName, fieldDefinitions, ct).ConfigureAwait(false);
+            await EnsureFieldDefinitionsAsync(session, tableName, fieldDefinitions, generatedFieldShapes, mode, ct).ConfigureAwait(false);
         }
 
         if (relationshipMappings is { Count: > 0 })
@@ -608,12 +658,20 @@ public class SchemaManager
     public async Task EnsureSchemaAsync<T>(ISurrealDbSession session, string tableName, SchemaMode mode = SchemaMode.Strict, CancellationToken ct = default)
     {
         _logger.LogDebug("Ensuring schema for type {Type} with table {Table} and mode {Mode}", typeof(T).Name, tableName, mode);
-        await session.RawQuery($"DEFINE TABLE {tableName} {GetSchemaSurql(mode)};", null, ct).ConfigureAwait(false);
+        await ExecuteDocumentSchemaDefinitionAsync(
+            session,
+            $"DEFINE TABLE IF NOT EXISTS {tableName} {GetSchemaSurql(mode)};",
+            $"define table '{tableName}'",
+            ct).ConfigureAwait(false);
 
         foreach (var (name, surrealType, isFlexible) in GetFieldSchemas(typeof(T)))
         {
-            foreach (var fieldSurql in BuildFieldDefinitions(name, tableName, surrealType, isFlexible))
-                await session.RawQuery(fieldSurql, null, ct).ConfigureAwait(false);
+            foreach (var fieldSurql in BuildFieldDefinitions(name, tableName, surrealType, isFlexible, mode))
+                await ExecuteDocumentSchemaDefinitionAsync(
+                    session,
+                    fieldSurql,
+                    $"define field '{name}' on table '{tableName}'",
+                    ct).ConfigureAwait(false);
         }
     }
 
@@ -678,22 +736,49 @@ public class SchemaManager
     /// </summary>
     public async Task EnsureFieldDefinitionsAsync(
         ISurrealDbSession session, string tableName, IReadOnlyList<FieldDefinition> fields, CancellationToken ct = default)
+        => await EnsureFieldDefinitionsAsync(session, tableName, fields, generatedFieldShapes: null, SchemaMode.Strict, ct).ConfigureAwait(false);
+
+    private async Task EnsureFieldDefinitionsAsync(
+        ISurrealDbSession session,
+        string tableName,
+        IReadOnlyList<FieldDefinition> fields,
+        IReadOnlyDictionary<string, (string SurrealType, bool IsFlexible)>? generatedFieldShapes,
+        SchemaMode tableMode,
+        CancellationToken ct)
     {
+        ValidateCustomFieldDefinitions(fields, generatedFieldShapes);
+
         foreach (var field in fields)
         {
             if (field.Remove)
             {
-                var removeSurql = $"REMOVE FIELD {field.FieldName} ON TABLE {tableName};";
+                var removeSurql = $"REMOVE FIELD IF EXISTS {field.FieldName} ON TABLE {tableName};";
                 _logger.LogDebug("Removing field definition {Field} on table {Table}", field.FieldName, tableName);
-                await session.RawQuery(removeSurql, null, ct).ConfigureAwait(false);
+                await ExecuteDocumentSchemaDefinitionAsync(
+                    session,
+                    removeSurql,
+                    $"remove field '{field.FieldName}' from table '{tableName}'",
+                    ct).ConfigureAwait(false);
                 continue;
             }
 
+            var fieldType = field.FieldType;
+            var isFlexible = false;
+            if (fieldType is null
+                && generatedFieldShapes is not null
+                && generatedFieldShapes.TryGetValue(field.FieldName, out var generatedShape))
+            {
+                fieldType = generatedShape.SurrealType;
+                isFlexible = generatedShape.IsFlexible;
+            }
+
             var sb = new StringBuilder();
-            sb.Append("DEFINE FIELD ").Append(field.FieldName);
+            sb.Append("DEFINE FIELD OVERWRITE ").Append(field.FieldName);
             sb.Append(" ON TABLE ").Append(tableName);
-            if (field.FieldType is not null)
-                sb.Append(" TYPE ").Append(field.FieldType);
+            if (fieldType is not null)
+                sb.Append(" TYPE ").Append(fieldType);
+            if (isFlexible && tableMode == SchemaMode.Strict)
+                sb.Append(" FLEXIBLE");
             if (field.DefaultValue is not null)
                 sb.Append(" DEFAULT ").Append(field.DefaultValue);
             if (field.AssertExpression is not null)
@@ -702,7 +787,28 @@ public class SchemaManager
                 sb.Append(" PERMISSIONS FOR ").Append(field.Permissions);
             sb.Append(';');
             _logger.LogDebug("Ensuring field definition {Field} on table {Table}", field.FieldName, tableName);
-            await session.RawQuery(sb.ToString(), null, ct).ConfigureAwait(false);
+            await ExecuteDocumentSchemaDefinitionAsync(
+                session,
+                sb.ToString(),
+                $"define field '{field.FieldName}' on table '{tableName}'",
+                ct).ConfigureAwait(false);
+
+        }
+    }
+
+    private static void ValidateCustomFieldDefinitions(
+        IReadOnlyList<FieldDefinition> fields,
+        IReadOnlyDictionary<string, (string SurrealType, bool IsFlexible)>? generatedFieldShapes)
+    {
+        foreach (var field in fields)
+        {
+            if (field.Remove || field.FieldType is not null)
+                continue;
+
+            if (generatedFieldShapes?.ContainsKey(field.FieldName) == true)
+                continue;
+
+            throw new InvalidOperationException(UnknownCustomFieldTypeMessage);
         }
     }
 
@@ -741,7 +847,7 @@ public class SchemaManager
             effectiveType == typeof(GeometryPoint) || effectiveType == typeof(GeometryPolygon) ? "geometry" :
             effectiveType == typeof(string) ? "string" :
             effectiveType == typeof(Guid) ? "uuid" :
-            effectiveType == typeof(long) || effectiveType == typeof(int) || effectiveType == typeof(short) || effectiveType == typeof(byte) ? "int" :
+            effectiveType == typeof(long) || effectiveType == typeof(int) || effectiveType == typeof(uint) || effectiveType == typeof(short) || effectiveType == typeof(byte) ? "int" :
             effectiveType == typeof(float) || effectiveType == typeof(double) || effectiveType == typeof(decimal) ? "float" :
             effectiveType == typeof(bool) ? "bool" :
             effectiveType == typeof(DateTime) || effectiveType == typeof(DateTimeOffset) ? "datetime" :
@@ -807,6 +913,7 @@ public class SchemaManager
             && effectiveType != typeof(Guid)
             && effectiveType != typeof(long)
             && effectiveType != typeof(int)
+            && effectiveType != typeof(uint)
             && effectiveType != typeof(short)
             && effectiveType != typeof(byte)
             && effectiveType != typeof(float)

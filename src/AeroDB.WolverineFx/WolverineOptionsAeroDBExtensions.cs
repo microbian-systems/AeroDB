@@ -92,6 +92,10 @@ public static class WolverineOptionsAeroDBExtensions
             sp.GetRequiredService<AeroDBCompositeMainMessageStore>().Identity,
             new AeroDBTenantMessageStoreReadiness(
                 () => sp.GetRequiredService<IWolverineRuntime>())));
+        services.AddSingleton<IAeroDBRootOutboxedSessionFactory>(sp =>
+            new AeroDBRootOutboxedSessionFactory(
+                sp.GetRequiredService<IDocumentStore>(),
+                sp.GetRequiredService<AeroDBCompositeMainMessageStore>()));
         services.AddSingleton<IAeroDBTenantedOutboxedSessionFactory, AeroDBTenantedOutboxedSessionFactory>();
         services.AddSingleton<IMessageStore>(sp => new MultiTenantedMessageStore(
             sp.GetRequiredService<AeroDBCompositeMainMessageStore>(),

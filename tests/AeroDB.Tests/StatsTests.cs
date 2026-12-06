@@ -111,7 +111,7 @@ public class StatsTests
     [Test]
     public async Task Stats_with_empty_result()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o => o.Schema.For<Person>());
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         var results = await session.Query<Person>()

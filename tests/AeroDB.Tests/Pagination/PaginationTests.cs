@@ -127,7 +127,7 @@ public class PaginationTests
     [Test]
     public async Task ToPagedList_empty()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o => o.Schema.For<Person>());
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         var paged = await session.Query<Person>().ToPagedListAsync(1, 10);

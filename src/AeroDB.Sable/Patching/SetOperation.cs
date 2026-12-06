@@ -37,21 +37,23 @@ internal class SetOperation
         _enumStorage = enumStorage;
     }
 
-    public string ToSurrealQL()
+    public string ToSurrealQL() => ToSurrealQL(FormatValue);
+
+    internal string ToSurrealQL(Func<object?, string> formatValue)
     {
         var fieldName = Escape(FieldName);
 
         return Kind switch
         {
-            OperationKind.Set => $"{fieldName} = {FormatValue(Value)}",
-            OperationKind.Increment => $"{fieldName} += {FormatValue(Value)}",
-            OperationKind.Append => $"{fieldName} = array::insert({fieldName}, {FormatValue(Value)})",
-            OperationKind.AppendIfNotExists => $"{fieldName} = {FormatAppendIfNotExists()}",
+            OperationKind.Set => $"{fieldName} = {formatValue(Value)}",
+            OperationKind.Increment => $"{fieldName} += {formatValue(Value)}",
+            OperationKind.Append => $"{fieldName} = array::insert({fieldName}, {formatValue(Value)})",
+            OperationKind.AppendIfNotExists => $"{fieldName} = {FormatAppendIfNotExists(formatValue)}",
             OperationKind.Insert => InsertIndex is null
-                ? $"{fieldName} += [{FormatValue(Value)}]"
-                : $"{fieldName} = array::insert({fieldName}, {FormatValue(Value)}, {InsertIndex})",
-            OperationKind.InsertIfNotExists => $"{fieldName} = {FormatInsertIfNotExists()}",
-            OperationKind.Remove => $"{fieldName} = array::filter({fieldName}, |$value| $value != {FormatValue(Value)})",
+                ? $"{fieldName} += [{formatValue(Value)}]"
+                : $"{fieldName} = array::insert({fieldName}, {formatValue(Value)}, {InsertIndex})",
+            OperationKind.InsertIfNotExists => $"{fieldName} = {FormatInsertIfNotExists(formatValue)}",
+            OperationKind.Remove => $"{fieldName} = array::filter({fieldName}, |$value| $value != {formatValue(Value)})",
             OperationKind.Duplicate => $"{fieldName} = {Escape(TargetField!)}",
             OperationKind.Rename => $"DROP $_; ALTER TABLE $_ RENAME COLUMN {Escape(OldName!)} TO {fieldName}",
             OperationKind.Delete => $"{fieldName} = NONE",
@@ -59,26 +61,26 @@ internal class SetOperation
         };
     }
 
-    private string FormatAppendIfNotExists()
+    private string FormatAppendIfNotExists(Func<object?, string> formatValue)
     {
         // array::add appends only when the value is not already present.
         var fieldName = Escape(FieldName);
-        return $"array::add({fieldName}, {FormatValue(Value)})";
+        return $"array::add({fieldName}, {formatValue(Value)})";
     }
 
-    private string FormatInsertIfNotExists()
+    private string FormatInsertIfNotExists(Func<object?, string> formatValue)
     {
         // IF array::find_index(field, value) IS NONE THEN array::insert(field, value, [index]) ELSE field END
         var fieldName = Escape(FieldName);
         var insertExpr = InsertIndex is null
-            ? $"array::insert({fieldName}, {FormatValue(Value)})"
-            : $"array::insert({fieldName}, {FormatValue(Value)}, {InsertIndex})";
-        return $"IF {FuncFindIndex()} IS NONE THEN {insertExpr} ELSE {fieldName} END";
+            ? $"array::insert({fieldName}, {formatValue(Value)})"
+            : $"array::insert({fieldName}, {formatValue(Value)}, {InsertIndex})";
+        return $"IF {FuncFindIndex(formatValue)} IS NONE THEN {insertExpr} ELSE {fieldName} END";
     }
 
-    private string FuncFindIndex()
+    private string FuncFindIndex(Func<object?, string> formatValue)
     {
-        return $"array::find_index({Escape(FieldName)}, {FormatValue(Value)})";
+        return $"array::find_index({Escape(FieldName)}, {formatValue(Value)})";
     }
 
     private static string Escape(string name)
@@ -87,7 +89,7 @@ internal class SetOperation
         return $"`{name}`";
     }
 
-    private string FormatValue(object? val) => val switch
+    internal string FormatValue(object? val) => val switch
     {
         null => "NONE",
         string s => $"'{s.Replace("'", "\\'")}'",

@@ -192,15 +192,26 @@ public class AeroDBOpsTests
     // ====================================================================
 
     [Test]
-    public void WolverineEnvelopeSchemas_Registers_AllSixTables()
+    public void WolverineEnvelopeSchemas_Registers_AllEightTables()
     {
         var options = new StoreOptions();
         var configurator = new WolverineEnvelopeSchemas();
 
         configurator.Configure(options);
 
-        // After Configure, 6 mappings should be registered
-        options.Schema.Mappings.Count.ShouldBe(6);
+        // Incoming, outgoing, dead-letter, node, sequence, lease, restrictions, and node records.
+        options.Schema.Mappings.Count.ShouldBe(8);
+        options.Schema.Mappings.Keys.ShouldBe(
+        [
+            typeof(WolverineIncomingEnvelope),
+            typeof(WolverineOutgoingEnvelope),
+            typeof(WolverineDeadLetterEnvelope),
+            typeof(WolverineNode),
+            typeof(WolverineNodeSequence),
+            typeof(WolverineLeadershipLease),
+            typeof(WolverineAgentRestrictions),
+            typeof(WolverineNodeRecords)
+        ], ignoreOrder: true);
     }
 
     [Test]
@@ -408,7 +419,7 @@ public class AeroDBOpsTests
         configurator.Configure(options);
 
         // Schema.For<T>() uses TryGetValue pattern, so duplicate calls are idempotent
-        options.Schema.Mappings.Count.ShouldBe(6);
+        options.Schema.Mappings.Count.ShouldBe(8);
     }
 
     [Test]

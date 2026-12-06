@@ -36,7 +36,11 @@ public class EntityIncludeTests
     [Test]
     public async Task IncludeReverse_Entity_empty_children_returns_empty_collection()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<EntityIncludeParent>();
+            o.Schema.For<EntityIncludeChild>();
+        });
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         var parent = new EntityIncludeParent { Title = "No Kids" };

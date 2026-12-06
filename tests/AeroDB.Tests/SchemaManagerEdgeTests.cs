@@ -130,7 +130,7 @@ public class SchemaManagerEdgeTests
         await schemaManager.EnsureFieldDefinitionsAsync(session, "identity_user", fields);
 
         await session.Received(1).RawQuery(
-            "REMOVE FIELD AccessFailedCount ON TABLE identity_user;",
+            "REMOVE FIELD IF EXISTS AccessFailedCount ON TABLE identity_user;",
             null,
             Arg.Any<CancellationToken>());
     }

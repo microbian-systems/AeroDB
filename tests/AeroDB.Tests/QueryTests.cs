@@ -114,7 +114,7 @@ public class QueryTests
     [Test]
     public async Task FirstOrDefault_no_match()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o => o.Schema.For<Person>());
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         var result = await session.Query<Person>().FirstOrDefaultAsync();
@@ -198,7 +198,7 @@ public class QueryTests
     [Test]
     public async Task Query_empty_returns_empty()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o => o.Schema.For<Person>());
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         var results = await session.Query<Person>().ToListAsync();
@@ -366,7 +366,7 @@ public class QueryTests
     [Test]
     public async Task SingleOrDefault_empty_returns_null()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o => o.Schema.For<Person>());
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         // no data — empty result should return null

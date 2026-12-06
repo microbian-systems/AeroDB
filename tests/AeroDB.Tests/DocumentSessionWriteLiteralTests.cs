@@ -1,7 +1,10 @@
 using AeroDB.Sable;
+using System.Buffers;
+using Dahomey.Cbor;
 using NSubstitute;
 using Shouldly;
 using SurrealDb.Net;
+using SurrealDb.Net.Models;
 using SurrealDb.Net.Models.Response;
 using System.Text.Json;
 
@@ -19,7 +22,7 @@ public class DocumentSessionWriteLiteralTests
                 Arg.Any<string>(),
                 Arg.Any<IReadOnlyDictionary<string, object?>?>(),
                 Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new SurrealDbResponse([])));
+            .Returns(Task.FromResult(SuccessfulWriteResponse()));
 
         var session = new DocumentSession(
             client,
@@ -56,7 +59,7 @@ public class DocumentSessionWriteLiteralTests
                 Arg.Any<string>(),
                 Arg.Any<IReadOnlyDictionary<string, object?>?>(),
                 Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new SurrealDbResponse([])));
+            .Returns(Task.FromResult(SuccessfulWriteResponse()));
         var session = new DocumentSession(client, surrealSession, new StoreOptions(), DocumentTracking.None);
         session.Store(new ComplexWriteDocument
         {
@@ -87,7 +90,7 @@ public class DocumentSessionWriteLiteralTests
                 Arg.Any<string>(),
                 Arg.Any<IReadOnlyDictionary<string, object?>?>(),
                 Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new SurrealDbResponse([])));
+            .Returns(Task.FromResult(SuccessfulWriteResponse()));
         var session = new DocumentSession(client, surrealSession, new StoreOptions(), DocumentTracking.None);
         session.Store(new DeepWriteDocument
         {
@@ -144,7 +147,7 @@ public class DocumentSessionWriteLiteralTests
                 Arg.Any<string>(),
                 Arg.Any<IReadOnlyDictionary<string, object?>?>(),
                 Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new SurrealDbResponse([])));
+            .Returns(Task.FromResult(SuccessfulWriteResponse()));
         var session = new DocumentSession(client, surrealSession, new StoreOptions(), DocumentTracking.None);
         session.Store(new DictionaryWriteDocument
         {
@@ -281,5 +284,26 @@ public class DocumentSessionWriteLiteralTests
     {
         using var document = JsonDocument.Parse(json);
         return document.RootElement.Clone();
+    }
+
+    private static SurrealDbResponse SuccessfulWriteResponse()
+    {
+        var options = SurrealDb.Net.Internals.Cbor.SurrealDbCborOptions.GetCborSerializerOptions(null);
+        var envelope = new Dictionary<string, object?>
+        {
+            ["status"] = "OK",
+            ["time"] = "1ns",
+            ["result"] = new[]
+            {
+                new Dictionary<string, object?>
+                {
+                    ["id"] = RecordId.From("system", "successful-write")
+                }
+            }
+        };
+        var bytes = new ArrayBufferWriter<byte>();
+        Cbor.Serialize(envelope, bytes, options);
+        var result = Cbor.Deserialize<ISurrealDbResult>(bytes.WrittenSpan, options);
+        return new SurrealDbResponse(new List<ISurrealDbResult> { result });
     }
 }

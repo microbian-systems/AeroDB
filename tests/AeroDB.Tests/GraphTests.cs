@@ -702,7 +702,11 @@ public class GraphIntegrationTests
     [Test]
     public async Task Relate_Rollback_Transaction_Discards_Edge()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<Person>();
+            o.Schema.Edge<Knows, Person, Person>(_ => { });
+        });
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         // Set up two persons
