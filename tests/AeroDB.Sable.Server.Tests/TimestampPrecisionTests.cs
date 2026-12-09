@@ -180,7 +180,7 @@ public sealed class TimestampPrecisionTests
         public static async Task<TimestampFixture> StartAsync(CancellationToken ct)
         {
             var fixture = new TimestampFixture($"aerodb-timestamp-precision-{Guid.NewGuid():N}", AvailablePort(), $"timestamp_{Guid.NewGuid():N}");
-            fixture._ownedContainerId = await DockerAsync(["run", "-d", "--rm", "--name", fixture._containerName, "--label", "aerodb.testfixture=timestamp-precision", "-p", $"127.0.0.1:{fixture._port}:8000", "surrealdb/surrealdb:v3.2.4", "start", "--user", Username, "--pass", Password, "memory"], ct);
+            fixture._ownedContainerId = await DockerAsync(["run", "-d", "--rm", "--name", fixture._containerName, "--label", "aerodb.testfixture=timestamp-precision", "-p", $"127.0.0.1:{fixture._port}:8000", "surrealdb/surrealdb:v4.0.2@sha256:78f3d9b702c9c5b4d8b3906d53b9936c641d20c6427a1414978deda5523f47a6", "start", "--user", Username, "--pass", Password, "memory"], ct);
             try { await fixture.WaitAsync(ct); return fixture; }
             catch { await fixture.DisposeAsync(); throw; }
         }
@@ -217,7 +217,7 @@ public sealed class TimestampPrecisionTests
                 try
                 {
                     await using var store = await CreateStoreAsync(timeout.Token);
-                    if ((await store.GetVersionAsync(timeout.Token))?.Contains("3.2.4", StringComparison.Ordinal) == true) return;
+                    if ((await store.GetVersionAsync(timeout.Token))?.Contains("4.0.2", StringComparison.Ordinal) == true) return;
                 }
                 catch (Exception) when (!timeout.IsCancellationRequested) { }
                 await Task.Delay(250, timeout.Token);

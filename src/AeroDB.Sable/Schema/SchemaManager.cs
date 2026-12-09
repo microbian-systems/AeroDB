@@ -142,14 +142,15 @@ public class SchemaManager
         string fieldName,
         string tableName,
         string surrealType,
-        bool isFlexible)
+        bool isFlexible,
+        bool hasExplicitArrayItem = false)
     {
         yield return $"DEFINE FIELD {fieldName} ON TABLE {tableName} TYPE {surrealType}{(isFlexible ? " FLEXIBLE" : string.Empty)};";
 
         // SurrealDB creates an implicit array item field for array<object>. In v3,
         // flexibility on the array field does not propagate to that item field, so
         // overwrite it explicitly to admit arbitrary properties in each embedded object.
-        if (isFlexible && surrealType.Contains("array<object>", StringComparison.Ordinal))
+        if (isFlexible && !hasExplicitArrayItem && surrealType.Contains("array<object>", StringComparison.Ordinal))
         {
             yield return $"DEFINE FIELD OVERWRITE {fieldName}.* ON TABLE {tableName} TYPE object FLEXIBLE;";
         }
@@ -466,9 +467,16 @@ public class SchemaManager
             .Select(r => r.ClrMemberName!)
             .ToHashSet(StringComparer.Ordinal);
 
+        // An explicitly typed or removed array item takes precedence over the
+        // flexible fallback. Applying both can look like a narrowing migration.
+        var explicitArrayItems = fieldDefinitions?
+            .Where(field => field.Remove || field.FieldType is not null)
+            .Select(field => field.FieldName)
+            .ToHashSet(StringComparer.Ordinal);
         foreach (var (name, surrealType, isFlexible) in GetFieldSchemas(entityType, schemaOptions, relationshipFieldNames, enumStorage))
         {
-            foreach (var fieldSurql in BuildFieldDefinitions(name, tableName, surrealType, isFlexible))
+            foreach (var fieldSurql in BuildFieldDefinitions(
+                name, tableName, surrealType, isFlexible, explicitArrayItems?.Contains(name + ".*") == true))
                 await session.RawQuery(fieldSurql, null, ct).ConfigureAwait(false);
         }
 

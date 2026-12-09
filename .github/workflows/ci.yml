@@ -8,17 +8,13 @@ on:
   workflow_dispatch:
 
 env:
-  DOTNET_VERSION: '10.0.x'
+  DOTNET_VERSION: '11.0.x'
 
 jobs:
   build-and-test:
-    name: Build & Test (SurrealDB ${{ matrix.surrealdb-version }})
+    name: Build & Test (SurrealDB 4.0.2)
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        surrealdb-version: ['3.2.5', '3.3.0']
     env:
       AeroDB_TEST_ENDPOINT: ws://127.0.0.1:8000/rpc
       AeroDB_TEST_NS: aerodb_ci_integration
@@ -43,7 +39,7 @@ jobs:
       - name: Start isolated SurrealDB for server and integration suites
         run: |
           docker run --detach --rm --name aerodb-ci-surrealdb \
-            -p 127.0.0.1:8000:8000 surrealdb/surrealdb:v${{ matrix.surrealdb-version }} \
+            -p 127.0.0.1:8000:8000 surrealdb/surrealdb:v4.0.2@sha256:78f3d9b702c9c5b4d8b3906d53b9936c641d20c6427a1414978deda5523f47a6 \
             start --bind 0.0.0.0:8000 --allow-all --unauthenticated memory
           for attempt in $(seq 1 30); do
             if curl --fail --silent http://127.0.0.1:8000/version; then exit 0; fi
@@ -60,7 +56,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: aerodb-test-results-${{ matrix.surrealdb-version }}
+          name: aerodb-test-results-4.0.2
           path: TestResults/
           if-no-files-found: warn
 

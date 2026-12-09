@@ -1,7 +1,7 @@
 version: '3.8'
 services:
   surrealdb:
-    image: surrealdb/surrealdb:latest
+    image: surrealdb/surrealdb:v4.0.2@sha256:78f3d9b702c9c5b4d8b3906d53b9936c641d20c6427a1414978deda5523f47a6
     ports:
       - "8000:8000"
     command: start --unauthenticated

@@ -27,7 +27,7 @@ internal sealed class AuthenticatedWolverineFixture : IAsyncDisposable
             GetAvailableLoopbackPort());
         var arguments =
             $"run -d --rm --name {fixture._containerName} --label aerodb.testfixture=node-coordination " +
-            $"-p 127.0.0.1:{fixture._port}:8000 surrealdb/surrealdb:v3.2.4 " +
+            $"-p 127.0.0.1:{fixture._port}:8000 surrealdb/surrealdb:v4.0.2@sha256:78f3d9b702c9c5b4d8b3906d53b9936c641d20c6427a1414978deda5523f47a6 " +
             $"start --user {Username} --pass {Password} memory";
 
         await RunDockerAsync(arguments, cancellationToken);
@@ -131,7 +131,7 @@ internal sealed class AuthenticatedWolverineFixture : IAsyncDisposable
             {
                 await using var store = CreateStore("bootstrap", "bootstrap");
                 await store.InitializeAsync(timeout.Token);
-                if ((await store.GetVersionAsync(timeout.Token))?.Contains("3.2.4", StringComparison.Ordinal) == true)
+                if ((await store.GetVersionAsync(timeout.Token))?.Contains("4.0.2", StringComparison.Ordinal) == true)
                     return;
 
                 lastFailure = new InvalidOperationException("Unexpected SurrealDB version.");
