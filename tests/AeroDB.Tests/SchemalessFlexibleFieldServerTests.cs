@@ -63,7 +63,7 @@ public sealed class SchemalessFlexibleFieldServerTests
             var cleanup = new Fixture(name, string.Empty, 0);
             try
             {
-                await DockerAsync(["run", "-d", "--rm", "--name", name, "--label", "aerodb.testfixture=schemaless-flexible", "-p", "127.0.0.1::8000", "surrealdb/surrealdb:v3.2.4", "start", "--user", User, "--pass", Password, "memory"], ct);
+                await DockerAsync(["run", "-d", "--rm", "--name", name, "--label", "aerodb.testfixture=schemaless-flexible", "-p", "127.0.0.1::8000", "surrealdb/surrealdb:v4.0.2@sha256:78f3d9b702c9c5b4d8b3906d53b9936c641d20c6427a1414978deda5523f47a6", "start", "--user", User, "--pass", Password, "memory"], ct);
                 var ports = await DockerAsync(["port", name, "8000/tcp"], ct);
                 var value = ports.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Single(x => x.StartsWith("127.0.0.1:", StringComparison.Ordinal));
                 if (!int.TryParse(value[(value.LastIndexOf(':') + 1)..], out var port) || port <= 0)
@@ -103,7 +103,7 @@ public sealed class SchemalessFlexibleFieldServerTests
                 try
                 {
                     var store = Documents.For(options => { options.Endpoint = $"ws://127.0.0.1:{port}/rpc"; options.Namespace = "schemaless"; options.Database = database; options.Username = User; options.Password = Password; });
-                    try { if ((await store.GetVersionAsync(timeout.Token))?.Contains("3.2.4", StringComparison.Ordinal) == true) return; }
+                    try { if ((await store.GetVersionAsync(timeout.Token))?.Contains("4.0.2", StringComparison.Ordinal) == true) return; }
                     finally { await store.DisposeAsync(); }
                 }
                 catch (Exception ex) { last = ex; }

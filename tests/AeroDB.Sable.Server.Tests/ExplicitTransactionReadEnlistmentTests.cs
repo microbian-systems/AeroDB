@@ -219,7 +219,7 @@ public sealed class ExplicitTransactionReadEnlistmentTests
         {
             var token = Guid.NewGuid().ToString("N");
             var container = $"aerodb-explicit-read-{token}";
-            var id = await RunDockerAsync($"run -d --rm --name {container} --label aerodb.testfixture=explicit-transaction-read -p 127.0.0.1::8000 surrealdb/surrealdb:v3.2.4 start --user {Username} --pass {Password} memory", ct);
+            var id = await RunDockerAsync($"run -d --rm --name {container} --label aerodb.testfixture=explicit-transaction-read -p 127.0.0.1::8000 surrealdb/surrealdb:v4.0.2@sha256:78f3d9b702c9c5b4d8b3906d53b9936c641d20c6427a1414978deda5523f47a6 start --user {Username} --pass {Password} memory", ct);
             try
             {
                 var binding = await RunDockerAsync($"port {container} 8000/tcp", ct);

@@ -65,7 +65,7 @@
 ## Git Submodules 
 - `./wolverine` - third-party WolverineFX source; read-only by default.
 - `./marten` - third-party MartenDB source; read-only by default.
-- `./surrealdb.net` - third-party SurrealDB client source; read-only by default.
+- SurrealDB client and embedded engines use the official NuGet packages.
 - Changes require the approved upstream bug-fix exception described above.
 
 ## Constraints & Rules

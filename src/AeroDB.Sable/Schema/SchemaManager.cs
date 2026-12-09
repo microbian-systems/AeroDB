@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.ComponentModel.DataAnnotations.Schema;
 using System.Reflection;
 using System.Text;
 using AeroDB.Sable.Metadata;
@@ -162,7 +163,8 @@ public class SchemaManager
         string tableName,
         string surrealType,
         bool isFlexible,
-        SchemaMode tableMode)
+        SchemaMode tableMode,
+        bool hasExplicitArrayItem = false)
     {
         var supportsFlexibleFields = tableMode == SchemaMode.Strict;
         var emitFlexible = isFlexible && supportsFlexibleFields;
@@ -171,7 +173,7 @@ public class SchemaManager
         // SurrealDB creates an implicit array item field for array<object>. In v3,
         // flexibility on the array field does not propagate to that item field, so
         // overwrite it explicitly to admit arbitrary properties in each embedded object.
-        if (emitFlexible && surrealType.Contains("array<object>", StringComparison.Ordinal))
+        if (emitFlexible && !hasExplicitArrayItem && surrealType.Contains("array<object>", StringComparison.Ordinal))
         {
             yield return $"DEFINE FIELD OVERWRITE {fieldName}.* ON TABLE {tableName} TYPE object FLEXIBLE;";
         }
@@ -512,9 +514,16 @@ public class SchemaManager
             $"define table '{tableName}'",
             ct).ConfigureAwait(false);
 
+        // An explicitly typed or removed array item takes precedence over the
+        // flexible fallback. Applying both can look like a narrowing migration.
+        var explicitArrayItems = fieldDefinitions?
+            .Where(field => field.Remove || field.FieldType is not null)
+            .Select(field => field.FieldName)
+            .ToHashSet(StringComparer.Ordinal);
         foreach (var (name, surrealType, isFlexible) in generatedFields)
         {
-            foreach (var fieldSurql in BuildFieldDefinitions(name, tableName, surrealType, isFlexible, mode))
+            foreach (var fieldSurql in BuildFieldDefinitions(
+                name, tableName, surrealType, isFlexible, mode, explicitArrayItems?.Contains(name + ".*") == true))
                 await ExecuteDocumentSchemaDefinitionAsync(
                     session,
                     fieldSurql,
@@ -748,6 +757,7 @@ public class SchemaManager
     {
         ValidateCustomFieldDefinitions(fields, generatedFieldShapes);
 
+        TableFieldInfo? currentFields = null;
         foreach (var field in fields)
         {
             if (field.Remove)
@@ -772,6 +782,26 @@ public class SchemaManager
                 isFlexible = generatedShape.IsFlexible;
             }
 
+            if (fieldType is not null && fieldType.Contains("array<object>", StringComparison.Ordinal)
+                && field.DefaultValue is null && field.AssertExpression is null && field.Permissions is null
+                && fields.Any(item => item.FieldName == field.FieldName + ".*" && (item.Remove || item.FieldType is not null)))
+            {
+                if (currentFields is null)
+                {
+                    var response = await session.RawQuery($"INFO FOR TABLE {tableName};", null, ct).ConfigureAwait(false);
+                    ThrowIfSchemaQueryFailed(response, $"inspect fields on table '{tableName}'");
+                    currentFields = response.GetValue<TableFieldInfo>(0)
+                        ?? throw new InvalidOperationException($"Missing field definitions for table '{tableName}'.");
+                }
+
+                // Rewriting an unchanged array resets its implicit item field.
+                // Keep an equivalent parent definition so explicit items remain intact.
+                var flexibility = isFlexible && tableMode == SchemaMode.Strict ? " FLEXIBLE" : string.Empty;
+                var expected = $"DEFINE FIELD {field.FieldName} ON {tableName} TYPE {fieldType}{flexibility} PERMISSIONS FULL";
+                if (currentFields.Fields.TryGetValue(field.FieldName, out var actual) && actual == expected)
+                    continue;
+            }
+
             var sb = new StringBuilder();
             sb.Append("DEFINE FIELD OVERWRITE ").Append(field.FieldName);
             sb.Append(" ON TABLE ").Append(tableName);
@@ -794,6 +824,12 @@ public class SchemaManager
                 ct).ConfigureAwait(false);
 
         }
+    }
+
+    private sealed class TableFieldInfo
+    {
+        [Column("fields")]
+        public Dictionary<string, string> Fields { get; set; } = [];
     }
 
     private static void ValidateCustomFieldDefinitions(

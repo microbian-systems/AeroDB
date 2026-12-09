@@ -145,7 +145,7 @@ public sealed class SystemAccountScopeServerTests
                 [
                     "run", "-d", "--rm", "--name", fixture._containerName,
                     "--label", $"{LabelKey}={LabelValue}", "-p", "127.0.0.1::8000",
-                    "surrealdb/surrealdb:v3.2.5", "start", "--user", RootUsername,
+                    "surrealdb/surrealdb:v4.0.2@sha256:78f3d9b702c9c5b4d8b3906d53b9936c641d20c6427a1414978deda5523f47a6", "start", "--user", RootUsername,
                     "--pass", RootPassword, "--bind", "0.0.0.0:8000", "memory"
                 ],
                 ct);
