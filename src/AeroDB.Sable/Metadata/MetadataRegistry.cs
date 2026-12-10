@@ -400,6 +400,17 @@ public static class MetadataRegistry
         {
             converted = decimal.Parse(decimalText, NumberStyles.Number, CultureInfo.InvariantCulture);
         }
+        else if (target == typeof(decimal) && raw is float or double)
+        {
+            // Sable's float-backed decimal fields used .NET 10's significant-digit rounding.
+            Span<char> text = stackalloc char[32];
+            var formatted = raw is float single
+                ? single.TryFormat(text, out var written, "G7", CultureInfo.InvariantCulture)
+                : ((double)raw).TryFormat(text, out written, "G15", CultureInfo.InvariantCulture);
+            if (!formatted || !decimal.TryParse(text[..written], NumberStyles.Float, CultureInfo.InvariantCulture, out var number))
+                throw new OverflowException("The floating-point value is outside the range of a decimal.");
+            converted = number;
+        }
         else if (target == typeof(string))
         {
             converted = raw as string
