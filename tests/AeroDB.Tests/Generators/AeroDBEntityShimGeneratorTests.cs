@@ -570,6 +570,16 @@ public sealed class RegisteredMaterializationDocument : AeroDB.Sable.SableDocume
     }
 
     [Test]
+    public void Generated_materializer_preserves_float_backed_and_native_decimal_values()
+    {
+        const decimal exactValue = 12345678901234567890.12m;
+        MetadataRegistry.ReadScalar<decimal>(29.99d, EnumStorage.AsString).ShouldBe(29.99m);
+        MetadataRegistry.ReadScalar<decimal?>(14.1f, EnumStorage.AsString).ShouldBe(14.1m);
+        MetadataRegistry.ReadScalar<decimal>(exactValue, EnumStorage.AsString).ShouldBe(exactValue);
+        Should.Throw<OverflowException>(() => MetadataRegistry.ReadScalar<decimal>(double.PositiveInfinity, EnumStorage.AsString));
+    }
+
+    [Test]
     public void Generated_materializer_keeps_json_ignored_defaults_when_raw_rows_contain_the_field()
     {
         MetadataRegistry.TryMaterialize<GeneratedIgnoredMemberFixture>(
