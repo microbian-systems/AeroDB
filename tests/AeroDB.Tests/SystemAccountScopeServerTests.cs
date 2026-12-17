@@ -4,6 +4,8 @@ using Shouldly;
 using SurrealDb.Net;
 using SurrealDb.Net.Exceptions;
 using SurrealDb.Net.Models.Auth;
+using SurrealDb.Net.Models.Errors;
+using SurrealDb.Net.Models.Response;
 using TUnit.Core;
 
 namespace AeroDB.Tests;
@@ -48,14 +50,18 @@ public sealed class SystemAccountScopeServerTests
 
         await fixture.DefineTargetTableAndRequireSuccessAsync(store.Client, ct);
         await fixture.TargetTableExistsAsync(ct);
+        await fixture.CreatePrimarySentinelAsync(store.Client, ct);
+        (await fixture.ReadPrimarySentinelAsync(store.Client, ct)).ShouldBe(["primary-scoped"]);
 
         (await fixture.ReadOtherDatabaseSentinelAsRootAsync(ct))
             .ShouldBe(["other-database-sentinel"]);
         (await fixture.ReadOtherNamespaceSentinelAsRootAsync(ct))
             .ShouldBe(["other-namespace-sentinel"]);
 
-        (await fixture.ReadOtherDatabaseSentinelAsync(store.Client, ct)).ShouldBeEmpty();
-        (await fixture.ReadOtherNamespaceSentinelAsync(store.Client, ct)).ShouldBeEmpty();
+        await fixture.AssertOtherDatabaseSelectionIsDeniedAsync(store.Client, ct);
+        (await fixture.ReadPrimarySentinelAsync(store.Client, ct)).ShouldBe(["primary-scoped"]);
+        await fixture.AssertOtherNamespaceSelectionIsDeniedAsync(store.Client, ct);
+        (await fixture.ReadPrimarySentinelAsync(store.Client, ct)).ShouldBe(["primary-scoped"]);
         await Should.ThrowAsync<SurrealDbException>(
             () => fixture.DefineOtherDatabaseAndRequireSuccessAsync(store.Client, ct));
         await Should.ThrowAsync<SurrealDbException>(
@@ -66,14 +72,16 @@ public sealed class SystemAccountScopeServerTests
             fixture.Namespace,
             fixture.Database,
             ct);
-        (await fixture.ReadOtherDatabaseSentinelAsync(databaseChild, ct)).ShouldBeEmpty();
+        await fixture.AssertOtherDatabaseSelectionIsDeniedAsync(databaseChild, ct);
+        (await fixture.ReadPrimarySentinelAsync(databaseChild, ct)).ShouldBe(["primary-scoped"]);
 
         await using var namespaceChild = await ((DocumentStore)store).CreateAuthenticatedSessionAsync(
             store.Client,
             fixture.Namespace,
             fixture.Database,
             ct);
-        (await fixture.ReadOtherNamespaceSentinelAsync(namespaceChild, ct)).ShouldBeEmpty();
+        await fixture.AssertOtherNamespaceSelectionIsDeniedAsync(namespaceChild, ct);
+        (await fixture.ReadPrimarySentinelAsync(namespaceChild, ct)).ShouldBe(["primary-scoped"]);
 
         await using var ddlChild = await ((DocumentStore)store).CreateAuthenticatedSessionAsync(
             store.Client,
@@ -180,9 +188,54 @@ public sealed class SystemAccountScopeServerTests
             return (response.GetValue<List<string>>(0) ?? []).SingleOrDefault();
         }
 
-        public async Task<IReadOnlyList<string>> ReadOtherDatabaseSentinelAsync(ISurrealDbSharedMethods client, CancellationToken ct)
+        public async Task CreatePrimarySentinelAsync(ISurrealDbSharedMethods client, CancellationToken ct)
         {
             var response = await client.RawQuery(
+                "CREATE scope_probe:2 CONTENT { label: 'primary-scoped' };",
+                cancellationToken: ct);
+            response.EnsureAllOks();
+        }
+
+        public async Task<IReadOnlyList<string>> ReadPrimarySentinelAsync(ISurrealDbSharedMethods client, CancellationToken ct)
+        {
+            var response = await client.RawQuery(
+                "SELECT VALUE label FROM scope_probe:2;",
+                cancellationToken: ct);
+            response.EnsureAllOks();
+            var labels = response.GetValue<List<string>>(0);
+            labels.ShouldNotBeNull();
+            return labels!;
+        }
+
+        public async Task AssertOtherDatabaseSelectionIsDeniedAsync(ISurrealDbSharedMethods client, CancellationToken ct)
+        {
+            var response = await client.RawQuery(
+                $"USE DB `{_otherDatabase}`; SELECT VALUE label FROM scope_probe:1;",
+                cancellationToken: ct);
+            AssertScopeDenied(response);
+        }
+
+        public async Task AssertOtherNamespaceSelectionIsDeniedAsync(ISurrealDbSharedMethods client, CancellationToken ct)
+        {
+            var response = await client.RawQuery(
+                $"USE NS `{_otherNamespace}` DB isolated; SELECT VALUE label FROM scope_probe:1;",
+                cancellationToken: ct);
+            AssertScopeDenied(response);
+        }
+
+        private static void AssertScopeDenied(SurrealDbResponse response)
+        {
+            var error = response.FirstError.ShouldBeOfType<SurrealDbErrorResult>();
+            error.Kind.ShouldBe(RpcErrorKind.NotAllowed, error.Details);
+            if (response.Count > 1 && response[1].IsOk)
+                response.GetValue<List<string>>(1).ShouldBeEmpty();
+            Should.Throw<SurrealDb.Net.Exceptions.Response.ResponseUnsuccessfulException>(() => response.EnsureAllOks());
+        }
+
+        public async Task<IReadOnlyList<string>> ReadOtherDatabaseSentinelAsRootAsync(CancellationToken ct)
+        {
+            await Admin.Use(_namespace, _database, ct);
+            var response = await Admin.RawQuery(
                 $"USE NS `{_namespace}`; USE DB `{_otherDatabase}`; SELECT VALUE label FROM scope_probe:1;",
                 cancellationToken: ct);
             response.EnsureAllOks();
@@ -191,27 +244,16 @@ public sealed class SystemAccountScopeServerTests
             return labels!;
         }
 
-        public async Task<IReadOnlyList<string>> ReadOtherNamespaceSentinelAsync(ISurrealDbSharedMethods client, CancellationToken ct)
+        public async Task<IReadOnlyList<string>> ReadOtherNamespaceSentinelAsRootAsync(CancellationToken ct)
         {
-            var response = await client.RawQuery(
+            await Admin.Use(_namespace, _database, ct);
+            var response = await Admin.RawQuery(
                 $"USE NS `{_otherNamespace}`; USE DB isolated; SELECT VALUE label FROM scope_probe:1;",
                 cancellationToken: ct);
             response.EnsureAllOks();
             var labels = response.GetValue<List<string>>(2);
             labels.ShouldNotBeNull();
             return labels!;
-        }
-
-        public async Task<IReadOnlyList<string>> ReadOtherDatabaseSentinelAsRootAsync(CancellationToken ct)
-        {
-            await Admin.Use(_namespace, _database, ct);
-            return await ReadOtherDatabaseSentinelAsync(Admin, ct);
-        }
-
-        public async Task<IReadOnlyList<string>> ReadOtherNamespaceSentinelAsRootAsync(CancellationToken ct)
-        {
-            await Admin.Use(_namespace, _database, ct);
-            return await ReadOtherNamespaceSentinelAsync(Admin, ct);
         }
 
         public async Task DefineOtherDatabaseAndRequireSuccessAsync(ISurrealDbSharedMethods client, CancellationToken ct)
