@@ -99,16 +99,16 @@ internal sealed class SurrealLiveQueryBuilder<T> : IAeroDBLiveQueryBuilder<T> wh
                               && _tenantId is not null
                               && MetadataDispatch.HasTenantId(typeof(T));
 
-        SurrealDbLiveQuery<T> sdkLive;
+        SurrealDbLiveQuery<Dictionary<string, object?>> sdkLive;
         if (_predicates.Count == 0 && _fields.Count == 0 && !needsTenancyFilter)
         {
-            sdkLive = await _session.LiveTable<T>(table, diff: false, ct)
+            sdkLive = await _session.LiveTable<Dictionary<string, object?>>(table, diff: false, ct)
                 .ConfigureAwait(false);
         }
         else
         {
             var sql = BuildSurrealQL(table, needsTenancyFilter);
-            sdkLive = await _session.LiveRawQuery<T>(sql, null, ct)
+            sdkLive = await _session.LiveRawQuery<Dictionary<string, object?>>(sql, null, ct)
                 .ConfigureAwait(false);
         }
 
@@ -121,7 +121,8 @@ internal sealed class SurrealLiveQueryBuilder<T> : IAeroDBLiveQueryBuilder<T> wh
             _onOpen,
             _channelCapacity,
             _options.LiveQueryChannelFullMode,
-            queryLogger);
+            queryLogger,
+            _options);
 
         await query.StartAsync(ct).ConfigureAwait(false);
         try

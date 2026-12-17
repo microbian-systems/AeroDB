@@ -12,6 +12,24 @@ public class Person : Record
     public List<string> Tags { get; set; } = new();
 }
 
+public class LiveQueryBinaryDocument : Record
+{
+    public byte[] Payload { get; set; } = [];
+    public Guid ExternalId { get; set; }
+}
+
+public class LiveQueryLongIdentityDocument
+{
+    public long Id { get; set; }
+    public string Name { get; set; } = "";
+}
+
+public class LiveQueryConfiguredIdentityDocument
+{
+    public string ExternalKey { get; set; } = "";
+    public string Name { get; set; } = "";
+}
+
 public class Product : Record
 {
     public string Name { get; set; } = "";

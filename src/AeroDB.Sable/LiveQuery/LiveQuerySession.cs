@@ -42,14 +42,15 @@ internal sealed class LiveQuerySession : ILiveQuerySession
         ObjectDisposedException.ThrowIf(_disposed, this);
         ThrowIfEncrypted<T>();
         var logger = _loggerFactory.CreateLogger<SurrealAeroDBLiveQuery<T>>();
-        var sdkLive = await _session.LiveRawQuery<T>(surql, parameters, ct)
+        var sdkLive = await _session.LiveRawQuery<Dictionary<string, object?>>(surql, parameters, ct)
             .ConfigureAwait(false);
 
         var query = new SurrealAeroDBLiveQuery<T>(
             sdkLive, null, null, null, null,
             _options.LiveQueryChannelCapacity,
             _options.LiveQueryChannelFullMode,
-            logger);
+            logger,
+            _options);
         await query.StartAsync(ct).ConfigureAwait(false);
         try
         {

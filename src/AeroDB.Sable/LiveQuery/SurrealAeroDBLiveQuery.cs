@@ -9,13 +9,14 @@ namespace AeroDB.Sable.LiveQuery;
 internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : class
 {
     private readonly Channel<AeroDBLiveChange<T>> _channel;
-    private readonly SurrealDbLiveQuery<T>? _sdkLive;
+    private readonly SurrealDbLiveQuery<Dictionary<string, object?>>? _sdkLive;
     private readonly IAsyncEnumerable<SurrealDbLiveQueryResponse>? _testSource;
     private readonly IReadOnlyList<Action<T>>? _onCreated;
     private readonly IReadOnlyList<Action<T>>? _onUpdated;
     private readonly IReadOnlyList<Action<T>>? _onDeleted;
     private readonly IReadOnlyList<Action>? _onOpen;
     private readonly ILogger<SurrealAeroDBLiveQuery<T>> _logger;
+    private readonly StoreOptions _options;
     private readonly CancellationTokenSource _cts = new();
 
     private Task? _readLoop;
@@ -29,15 +30,16 @@ internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : 
     /// Production constructor: wraps a real <see cref="SurrealDbLiveQuery{T}"/> from the SDK.
     /// </summary>
     internal SurrealAeroDBLiveQuery(
-        SurrealDbLiveQuery<T> sdkLive,
+        SurrealDbLiveQuery<Dictionary<string, object?>> sdkLive,
         IReadOnlyList<Action<T>>? onCreated,
         IReadOnlyList<Action<T>>? onUpdated,
         IReadOnlyList<Action<T>>? onDeleted,
         IReadOnlyList<Action>? onOpen,
         int channelCapacity,
         BoundedChannelFullMode fullMode,
-        ILogger<SurrealAeroDBLiveQuery<T>> logger)
-        : this(onCreated, onUpdated, onDeleted, onOpen, channelCapacity, fullMode, logger)
+        ILogger<SurrealAeroDBLiveQuery<T>> logger,
+        StoreOptions options)
+        : this(onCreated, onUpdated, onDeleted, onOpen, channelCapacity, fullMode, logger, options)
     {
         _sdkLive = sdkLive;
     }
@@ -54,8 +56,9 @@ internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : 
         IReadOnlyList<Action>? onOpen,
         int channelCapacity,
         BoundedChannelFullMode fullMode,
-        ILogger<SurrealAeroDBLiveQuery<T>> logger)
-        : this(onCreated, onUpdated, onDeleted, onOpen, channelCapacity, fullMode, logger)
+        ILogger<SurrealAeroDBLiveQuery<T>> logger,
+        StoreOptions? options = null)
+        : this(onCreated, onUpdated, onDeleted, onOpen, channelCapacity, fullMode, logger, options ?? new StoreOptions())
     {
         _testSource = source;
     }
@@ -67,13 +70,15 @@ internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : 
         IReadOnlyList<Action>? onOpen,
         int channelCapacity,
         BoundedChannelFullMode fullMode,
-        ILogger<SurrealAeroDBLiveQuery<T>> logger)
+        ILogger<SurrealAeroDBLiveQuery<T>> logger,
+        StoreOptions options)
     {
         _onCreated = onCreated;
         _onUpdated = onUpdated;
         _onDeleted = onDeleted;
         _onOpen = onOpen;
         _logger = logger;
+        _options = options;
 
         _channel = Channel.CreateBounded<AeroDBLiveChange<T>>(
             new BoundedChannelOptions(channelCapacity)
@@ -226,7 +231,7 @@ internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : 
                 ex,
                 "{Callback} handler threw for document {Id}",
                 callbackName,
-                ExtractId(document));
+                ExtractId(document, GetIdentityProperty()));
         }
     }
 
@@ -360,20 +365,29 @@ internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : 
     /// Maps an SDK <see cref="SurrealDbLiveQueryResponse"/> to a AeroDB.Sable <see cref="AeroDBLiveChange{T}"/>.
     /// Pattern-matches on the concrete response type.
     /// </summary>
-    private static AeroDBLiveChange<T> MapToAeroDBChange(SurrealDbLiveQueryResponse response)
+    private AeroDBLiveChange<T> MapToAeroDBChange(SurrealDbLiveQueryResponse response)
         => response switch
         {
             SurrealDbLiveQueryOpenResponse
                 => new AeroDBLiveChange<T>(AeroDBLiveAction.Open, null, default),
 
             SurrealDbLiveQueryCreateResponse<T> c
-                => new AeroDBLiveChange<T>(AeroDBLiveAction.Created, ExtractId(c.Result), c.Result),
+                => new AeroDBLiveChange<T>(AeroDBLiveAction.Created, ExtractId(c.Result, GetIdentityProperty()), c.Result),
+
+            SurrealDbLiveQueryCreateResponse<Dictionary<string, object?>> c
+                => Materialize(AeroDBLiveAction.Created, c.Result),
 
             SurrealDbLiveQueryUpdateResponse<T> u
-                => new AeroDBLiveChange<T>(AeroDBLiveAction.Updated, ExtractId(u.Result), u.Result),
+                => new AeroDBLiveChange<T>(AeroDBLiveAction.Updated, ExtractId(u.Result, GetIdentityProperty()), u.Result),
+
+            SurrealDbLiveQueryUpdateResponse<Dictionary<string, object?>> u
+                => Materialize(AeroDBLiveAction.Updated, u.Result),
 
             SurrealDbLiveQueryDeleteResponse<T> d
-                => new AeroDBLiveChange<T>(AeroDBLiveAction.Deleted, ExtractId(d.Result), d.Result),
+                => new AeroDBLiveChange<T>(AeroDBLiveAction.Deleted, ExtractId(d.Result, GetIdentityProperty()), d.Result),
+
+            SurrealDbLiveQueryDeleteResponse<Dictionary<string, object?>> d
+                => Materialize(AeroDBLiveAction.Deleted, d.Result),
 
             SurrealDbLiveQueryCloseResponse close
                 => new AeroDBLiveChange<T>(AeroDBLiveAction.Closed, null, default, close.Reason),
@@ -382,22 +396,56 @@ internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : 
                     $"Unknown SurrealDbLiveQueryResponse type: {response.GetType()}")
         };
 
+    private AeroDBLiveChange<T> Materialize(
+        AeroDBLiveAction action,
+        Dictionary<string, object?> result)
+    {
+        var records = new List<Dictionary<string, object?>>
+        {
+            new(result, StringComparer.OrdinalIgnoreCase)
+        };
+        var identityProperty = GetIdentityProperty();
+        var document = InternalSessionBase.DeserializePocoFromList<T>(
+            records,
+            identityProperty,
+            _options.Schema,
+            _options.EnumStorage)
+            .SingleOrDefault();
+
+        if (document is null)
+        {
+            throw new InvalidOperationException(
+                $"Live query returned a record that could not be materialized as {typeof(T).Name}.");
+        }
+
+        return new AeroDBLiveChange<T>(action, ExtractId(document, identityProperty), document);
+    }
+
+    private string GetIdentityProperty()
+        => _options.Schema.Mappings.GetValueOrDefault(typeof(T))?.IdentityProperty ?? "Id";
+
     /// <summary>
     /// Extracts a string representation of the record ID from a document.
     /// Checks for <see cref="Record"/> base class first (fast path),
     /// then falls back to reflection on an "Id" property.
     /// </summary>
-    private static string? ExtractId(T? doc)
+    private static string? ExtractId(T? doc, string identityProperty)
     {
         if (doc is Record r)
         {
+            if (r.Id is { } recordId
+                && recordId.TryDeserializeId<object>(out var id))
+            {
+                return $"{recordId.Table}:{id}";
+            }
+
             return r.Id?.ToString();
         }
 
         // L1: Reflection fallback — consider replacing with source-generated accessor
         return doc?
             .GetType()
-            .GetProperty("Id")
+            .GetProperty(identityProperty)
             ?.GetValue(doc)
             ?.ToString();
     }
