@@ -1,5 +1,25 @@
 # AeroDB.SurrealDb.EfCore Project Guidelines
 
+## GitHub Flow and development sync
+
+- Follow [GitHub Flow](https://docs.github.com/en/get-started/using-github/github-flow)
+  with `develop` as the current integration branch. Use a short-lived topic
+  branch for a focused change, test it, review the PR and retire the branch
+  after merge. Avoid long-lived checkpoint branches. Preserve existing work
+  and follow the repository's authorization requirements for each Git action.
+- At the start of work and before integration testing or handoff, check the
+  current branch against its same-named upstream on `origin`. Report any
+  unpublished commits. Integrating a different branch is a separate operation.
+- When consumed from ContractorAI, use its root `scripts/Sync-Submodules.ps1`
+  with `-Module` and `-RequireCurrent` to verify active paths. With sync
+  approval, add `-Apply` to update and rerun affected tests. Fast-forward
+  clean branches only. Report local work, diverged history, detached HEAD
+  or missing tracking without stashing, resetting or switching branches.
+- Leave third-party repositories and forks alone. Do not change parent
+  gitlinks, create commits or push without separate authorization. CI and
+  releases use the recorded revisions. Respect `Directory.Packages.props`
+  wherever central NuGet package management is enabled.
+
 ## Submodule ownership and third-party bug fixes
 
 - Verify the original project's ownership before changing a submodule. A fork
