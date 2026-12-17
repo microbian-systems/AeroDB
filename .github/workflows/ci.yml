@@ -7,6 +7,9 @@ on:
     branches: [ main, develop ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   DOTNET_VERSION: '11.0.x'
 
@@ -36,6 +39,10 @@ jobs:
       - name: Build
         run: dotnet build src/AeroDB.slnx --configuration Release --no-restore
 
+      - name: Verify Balanced failover diagnostic policy
+        shell: pwsh
+        run: ./build/test-balanced-diagnostic.ps1
+
       - name: Start isolated SurrealDB for server and integration suites
         run: |
           docker run --detach --rm --name aerodb-ci-surrealdb \
@@ -48,9 +55,9 @@ jobs:
           docker logs aerodb-ci-surrealdb
           exit 1
 
-      - name: Run every AeroDB test suite
+      - name: Run every AeroDB test suite and report Balanced failover separately
         shell: pwsh
-        run: ./build/test-all.ps1 -Configuration Release -NoBuild
+        run: ./build/test-all.ps1 -Configuration Release -NoBuild -ClassifyDeferredWolverineDiagnostic
 
       - name: Upload all test results
         if: always()

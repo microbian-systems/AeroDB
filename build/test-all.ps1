@@ -4,10 +4,15 @@ param(
     [string]$Configuration = 'Release',
     [switch]$NoBuild,
     [switch]$PackageConsumerOnly,
+    [switch]$ClassifyDeferredWolverineDiagnostic,
     [string]$ResultsDirectory
 )
 
 $ErrorActionPreference = 'Stop'
+if ($ClassifyDeferredWolverineDiagnostic -and ($env:GITHUB_ACTIONS -ne 'true' -or $PackageConsumerOnly)) {
+    throw 'The Balanced diagnostic classification is restricted to full GitHub Actions runs.'
+}
+. (Join-Path $PSScriptRoot 'Get-BalancedDiagnostic.ps1')
 $PSNativeCommandUseErrorActionPreference = $false
 $repositoryRoot = Split-Path $PSScriptRoot -Parent
 if (-not $ResultsDirectory) {
@@ -54,8 +59,9 @@ function Get-SuiteResult {
         [Parameter(Mandatory)] [int] $ExitCode
     )
 
-    $report = Get-ChildItem $SuiteResults -Filter '*.trx' |
-        Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+    $reports = @(Get-ChildItem $SuiteResults -Filter '*.trx' | Sort-Object LastWriteTimeUtc -Descending)
+    $report = $reports[0]
+    $diagnostic = 'None'
     $passed = $failed = $skipped = 0
     if ($report) {
         [xml]$xml = Get-Content -LiteralPath $report.FullName -Raw
@@ -63,7 +69,12 @@ function Get-SuiteResult {
         $passed = [int]$counters.passed
         $failed = [int]$counters.failed + [int]$counters.error + [int]$counters.timeout + [int]$counters.aborted
         $skipped = [int]$counters.notExecuted + [int]$counters.notRunnable
-        if ([int]$counters.executed -eq 0 -or $failed -gt 0) { $ExitCode = 1 }
+        if ($ClassifyDeferredWolverineDiagnostic -and $SuiteName -ceq 'AeroDB.Tests') {
+            $diagnostic = Get-BalancedDiagnostic $xml $ExitCode $reports.Count
+        }
+        if ($ExitCode -eq 0 -and ([int]$counters.executed -eq 0 -or $failed -gt 0 -or $diagnostic -eq 'Blocking')) {
+            $ExitCode = 1
+        }
     }
     else {
         Write-Warning "$SuiteName produced no TRX report; discovery, package, restore, build or runtime may have failed."
@@ -74,6 +85,7 @@ function Get-SuiteResult {
         Passed = $passed
         Failed = $failed
         Skipped = $skipped
+        Diagnostic = $diagnostic
         ExitCode = $ExitCode
     }
 }
@@ -151,6 +163,10 @@ $summary = [Collections.Generic.List[string]]::new()
 $summary.Add('| Suite | Passed | Failed | Skipped | Exit code |')
 $summary.Add('|---|---:|---:|---:|---:|')
 $failedSuites = 0
+$deferred = 0
+if ($ClassifyDeferredWolverineDiagnostic -and @($projects | Where-Object BaseName -CEQ 'AeroDB.Tests').Count -ne 1) {
+    throw 'Expected one AeroDB.Tests project with the Balanced leadership diagnostic.'
+}
 foreach ($project in $projects) {
     $suiteName = $project.BaseName
     $suiteResults = Join-Path $runResults $suiteName
@@ -167,7 +183,11 @@ foreach ($project in $projects) {
     $failed = $suiteResult.Failed
     $skipped = $suiteResult.Skipped
     $suiteExitCode = $suiteResult.ExitCode
-    if ($suiteExitCode -ne 0) { $failedSuites++ }
+    if ($suiteResult.Diagnostic -eq 'Deferred') {
+        $deferred++
+        Write-Host '::warning title=Wolverine Balanced failover::The former leader kept running after lease loss. Clustered failover remains unsafe. The failure is retained in the test results.'
+    }
+    elseif ($suiteExitCode -ne 0) { $failedSuites++ }
     $summary.Add("| $suiteName | $passed | $failed | $skipped | $suiteExitCode |")
 }
 
@@ -186,7 +206,10 @@ if ($suiteExitCode -ne 0) { $failedSuites++ }
 $summary.Add("| $suiteName | $passed | $failed | $skipped | $suiteExitCode |")
 
 $summary.Add('')
-$summary.Add("$($projects.Count + 1) suites attempted; $failedSuites failed. Skips are reported explicitly, not counted as passes.")
+$summary.Add("$($projects.Count + 1) suites attempted. Blocking suite failures: $failedSuites. Deferred diagnostic failures: $deferred.")
+if ($deferred) {
+    $summary.Add('**Not all tests passed.** Wolverine Balanced failover failed after lease loss. Do not rely on clustered leadership. See AeroDB.Tests TRX for the failed assertion.')
+}
 $summaryText = $summary -join [Environment]::NewLine
 Write-Host $summaryText
 $summaryPath = Join-Path $ResultsDirectory 'test-suite-summary.md'
