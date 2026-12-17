@@ -2,9 +2,9 @@ name: CI (Build & Test)
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main ]
   pull_request:
-    branches: [ main, develop ]
+    branches: [ main ]
   workflow_dispatch:
 
 permissions:
@@ -32,6 +32,10 @@ jobs:
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
           global-json-file: global.json
+
+      - name: Check release tag parsing
+        shell: pwsh
+        run: ./build/test-release-version.ps1
 
       - name: Restore
         run: dotnet restore src/AeroDB.slnx
