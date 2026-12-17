@@ -473,10 +473,10 @@ public class IEntityTests
     [Test]
     public async Task EntityLong_query_empty_table_no_crash()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o => o.Schema.For<EntityProduct>());
         await using var session = await store.QuerySessionAsync();
 
-        // Query an entity type that has never had data stored — should not crash
+        // Query a mapped entity type with no rows — should not crash.
         var results = await session.Query<EntityProduct>().ToListAsync();
 
         results.ShouldNotBeNull();

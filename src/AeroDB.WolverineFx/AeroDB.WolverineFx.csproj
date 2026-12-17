@@ -7,14 +7,15 @@
     </PropertyGroup>
     <ItemGroup>
         <InternalsVisibleTo Include="AeroDB.Tests" />
+        <InternalsVisibleTo Include="AeroDB.Sable.Server.Tests" />
     </ItemGroup>
     <ItemGroup>
         <ProjectReference Include="..\AeroDB.Sable\AeroDB.Sable.csproj" />
+        <PackageReference Include="SurrealDb.Net" />
     </ItemGroup>
     <ItemGroup>
     <PackageReference Include="Dahomey.Cbor" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
-    <PackageReference Include="SurrealDb.Net" />
         <PackageReference Include="WolverineFx" />
     </ItemGroup>
 </Project>

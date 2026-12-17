@@ -576,7 +576,10 @@ public class FetchIncludeIntegrationTests
     [Test]
     public async Task Include_NoMatchingRecords_DoesNotThrow()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<User>();
+        });
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         // Create an issue with a non-existent user reference
@@ -660,7 +663,11 @@ public class FetchIncludeIntegrationTests
     [Test]
     public async Task Fetch_ChainedTypedRecord_AccumulatesFields()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<OrderWithCustomer>();
+            o.Schema.For<Customer>();
+        });
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         var order = new OrderWithCustomer { Product = "Chained" };
@@ -683,7 +690,11 @@ public class FetchIncludeIntegrationTests
     {
         // Note: Full FETCH + Include chaining is limited in the embedded engine.
         // This test verifies the chaining API surface and that basic queries work.
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<FetchableRecord>();
+            o.Schema.For<User>();
+        });
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         // Create a record
@@ -733,7 +744,11 @@ public class FetchIncludeIntegrationTests
     [Test]
     public async Task Include_Forward_NullLinkedRecord()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<OrderWithCustomer>();
+            o.Schema.For<Customer>();
+        });
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         var order = new OrderWithCustomer { Product = "Widget", Customer = null };
@@ -888,7 +903,11 @@ public class FetchIncludeIntegrationTests
     [Test]
     public async Task IncludeReverse_EmptyChildSet()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<OrderWithItems>();
+            o.Schema.For<OrderLineItem>();
+        });
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         var order = new OrderWithItems { Name = "Empty Order" };
@@ -1168,7 +1187,11 @@ public class FetchIncludeIntegrationTests
     [Test]
     public async Task IncludeReverse_EmptyResultSet_NoCrash()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<OrderWithItems>();
+            o.Schema.For<OrderLineItem>();
+        });
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         // Query with conditions that return no results
@@ -1183,7 +1206,11 @@ public class FetchIncludeIntegrationTests
     [Test]
     public async Task FilterInclude_EmptyResultSet_NoCrash()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<OrderWithItems>();
+            o.Schema.For<OrderLineItem>();
+        });
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         var results = await session.Query<OrderWithItems>()
@@ -1198,7 +1225,11 @@ public class FetchIncludeIntegrationTests
     [Test]
     public async Task IncludeForward_NullCustomer_DoesNotThrow()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<OrderWithCustomer>();
+            o.Schema.For<Customer>();
+        });
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         var order = new OrderWithCustomer { Product = "Orphan", Customer = null };
@@ -1296,7 +1327,11 @@ public class FilterIncludeIntegrationTests
     [Test]
     public async Task FilterInclude_NoIncludes_ReturnsEmpty()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<OrderWithItems>();
+            o.Schema.For<OrderLineItem>();
+        });
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         var order = new OrderWithItems { Name = "Lonely Order" };
@@ -1529,7 +1564,11 @@ public class AutoFetchIntegrationTests
     [Test]
     public async Task Select_Dto_NullCustomer_DoesNotThrow()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<OrderWithCustomer>();
+            o.Schema.For<Customer>();
+        });
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         var order = new OrderWithCustomer { Product = "Orphan", Customer = null };
@@ -1912,7 +1951,12 @@ public class IncludeGraphIntegrationTests
     [Test]
     public async Task CustomerOrders_NoItems_EmptyCollections()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o =>
+        {
+            o.Schema.For<ClientOrder>();
+            o.Schema.For<OrderLineItem>();
+            o.Schema.For<Customer>();
+        });
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         var customer = new Customer { Name = "Orderless" };

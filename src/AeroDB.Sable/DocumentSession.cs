@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Reflection;
 using System.Text.Json;
+using AeroDB.Sable.Internals;
 using AeroDB.Sable.Internals.Cbor;
 using AeroDB.Sable.LiveQuery;
 using AeroDB.Sable.Metadata;
@@ -16,6 +17,8 @@ namespace AeroDB.Sable;
 /// <summary>The concrete document session implementing <see cref="IDocumentSession"/>. Manages a unit-of-work with automatic change tracking, identity map, event appending, and transactional save via SurrealDB.</summary>
 public class DocumentSession : InternalSessionBase, IDocumentSession
 {
+    private const int MaximumInlineLiteralDepth = 8;
+
     private static readonly JsonSerializerOptions DefaultLiteralSerializerOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase
@@ -61,12 +64,43 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     /// runs inside this transaction without auto-committing.
     /// </summary>
     private SurrealDbTransaction? _explicitTransaction;
+    private IAsyncDisposable? _explicitTransactionLease;
+    private SurrealDbTransaction? _pendingAutoEventTransaction;
+    private IAsyncDisposable? _pendingAutoEventTransactionLease;
+    private ISurrealDbSession? _activeSaveSession;
+    private readonly List<IChangeSet> _pendingExplicitChangeSets = [];
+    private readonly List<DocumentVersionFence> _queuedVersionFences = [];
+    private readonly List<DocumentVersionFence> _pendingExplicitVersionFences = [];
+    private readonly List<ValidatedRecordMutation> _queuedRecordMutations = [];
+    private readonly HashSet<(string? Database, string Table)> _explicitWrittenTables = [];
+    private bool _explicitTransactionHasOpaqueOperation;
+    private bool _recordMutationQueueClosed;
+    private bool _explicitTransactionFailed;
+    private bool _isSavingChanges;
 
-    // SurrealDb.Net 0.10.2 exposes transaction objects for embedded transports,
-    // but those engines reject queries carrying the transaction id. Keep their
-    // established eager-write behavior while real server transports execute
-    // document, patch, and graph mutations through the transaction session.
-    private bool UsesEmbeddedTransport => Session.Uri?.Scheme is "mem" or "rocksdb" or "surrealkv";
+    internal protected override ISurrealDbSession OperationSession =>
+        _activeSaveSession ?? _explicitTransaction ?? _pendingAutoEventTransaction ?? Session;
+
+    internal protected override Task<ISurrealDbSession> GetReadSessionForSchemaAsync(
+        string? schemaName, CancellationToken ct = default)
+    {
+        if (_explicitTransaction is null)
+            return base.GetReadSessionForSchemaAsync(schemaName, ct);
+
+        ct.ThrowIfCancellationRequested();
+        ValidateExplicitTransactionDatabaseTarget(schemaName);
+        return Task.FromResult<ISurrealDbSession>(_explicitTransaction);
+    }
+
+    protected override void OnRawOperation()
+    {
+        if (_explicitTransaction is not null)
+            _explicitTransactionHasOpaqueOperation = true;
+
+        if (ActiveVersionFences.Count > 0)
+            throw new InvalidOperationException(
+                "Raw SQL commands and queries cannot be combined with an active document version fence because record overlap cannot be proven safe.");
+    }
 
     /// <summary>
     /// Whether this session owns the explicit transaction and is responsible for
@@ -83,23 +117,21 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             ? _concurrencyOverride.Value == ConcurrencyChecks.Enabled
             : Options.UseOptimisticConcurrency;
 
+    internal protected override bool UseOptimisticConcurrencyFor(Type documentType)
+    {
+        if (_concurrencyOverride.HasValue)
+            return _concurrencyOverride.Value == ConcurrencyChecks.Enabled;
+
+        return Options.UseOptimisticConcurrency
+            || Options.Schema.Mappings.GetValueOrDefault(documentType)?.UseOptimisticConcurrency == true;
+    }
+
     /// <summary>
     /// Cached <c>MethodInfo</c> for <see cref="SurrealDbResponse.GetValue{T}"/>,
     /// used by <see cref="CheckConcurrencyAsync"/> to avoid reflection lookup on every call.
     /// </summary>
     private static readonly MethodInfo? GetValueMethod = typeof(SurrealDbResponse).GetMethods()
         .FirstOrDefault(m => m.Name == "GetValue" && m.IsGenericMethodDefinition);
-
-    /// <summary>
-    /// Cached <c>MethodInfo</c> for <c>ISurrealDbSession.Create&lt;T&gt;</c>,
-    /// used by <see cref="CreateEntityAsync"/> to avoid reflection lookup on every call.
-    /// </summary>
-    private static readonly MethodInfo? CreateMethod = typeof(ISurrealDbSession).GetMethods()
-        .FirstOrDefault(m => m.Name == nameof(ISurrealDbSession.Create)
-            && m.IsGenericMethodDefinition
-            && m.GetParameters().Length == 3
-            && m.GetParameters()[0].ParameterType == typeof(string)
-            && m.GetParameters()[2].ParameterType == typeof(CancellationToken));
 
     /// <summary>
     /// Cached <c>MethodInfo</c> for <c>ISurrealDbSharedMethods.Upsert&lt;T, T&gt;</c>,
@@ -161,9 +193,17 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     {
         if (_explicitTransaction != null)
             throw new InvalidOperationException("A transaction is already in progress.");
+        if (_pendingAutoEventTransaction != null)
+            throw new InvalidOperationException("Pending event changes must be saved or cleared before beginning an explicit transaction.");
 
-        _explicitTransaction = Session.BeginTransaction(DefaultCt).GetAwaiter().GetResult();
+        var coordinated = EmbeddedTransactionCoordinator
+            .BeginAsync(Session, DefaultCt)
+            .GetAwaiter()
+            .GetResult();
+        _explicitTransaction = coordinated.Transaction;
+        _explicitTransactionLease = coordinated.Lease;
         _ownsTransaction = true;
+        _explicitTransactionFailed = false;
         return new AeroDBTransaction(_explicitTransaction, this);
     }
 
@@ -181,9 +221,14 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     {
         if (_explicitTransaction != null)
             throw new InvalidOperationException("A transaction is already in progress.");
+        if (_pendingAutoEventTransaction != null)
+            throw new InvalidOperationException("Pending event changes must be saved or cleared before beginning an explicit transaction.");
 
-        _explicitTransaction = await Session.BeginTransaction(ct).ConfigureAwait(false);
+        var coordinated = await EmbeddedTransactionCoordinator.BeginAsync(Session, ct).ConfigureAwait(false);
+        _explicitTransaction = coordinated.Transaction;
+        _explicitTransactionLease = coordinated.Lease;
         _ownsTransaction = true;
+        _explicitTransactionFailed = false;
         return new AeroDBTransaction(_explicitTransaction, this);
     }
 
@@ -195,12 +240,73 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     {
         if (_explicitTransaction == null)
             throw new InvalidOperationException("No active transaction to commit.");
+        if (_explicitTransactionFailed)
+        {
+            throw new InvalidOperationException(
+                "The active transaction failed a version fence or save operation and cannot be committed. " +
+                "Roll it back before continuing.");
+        }
 
-        await FlushPendingGraphOperationsAsync(ct).ConfigureAwait(false);
-        await _explicitTransaction.Commit(ct).ConfigureAwait(false);
-        await _explicitTransaction.DisposeAsync().ConfigureAwait(false);
-        _explicitTransaction = null;
-        _ownsTransaction = false;
+        var transaction = _explicitTransaction;
+        var committed = false;
+        IChangeSet[] committedChangeSets = [];
+        try
+        {
+            await FlushPendingGraphOperationsAsync(ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            await CommitWithOutcomeAsync(transaction, ct).ConfigureAwait(false);
+            MarkVersionFencesCommitted(_pendingExplicitVersionFences);
+            committedChangeSets = _pendingExplicitChangeSets.ToArray();
+            _pendingExplicitChangeSets.Clear();
+            _pendingExplicitVersionFences.Clear();
+            ClearExplicitTransactionFootprints();
+            committed = true;
+        }
+        catch
+        {
+            MarkVersionFencesFailed(_pendingExplicitVersionFences);
+            _pendingExplicitChangeSets.Clear();
+            _pendingExplicitVersionFences.Clear();
+            ClearExplicitTransactionFootprints();
+            _queuedRelations.Clear();
+            _queuedUnrelations.Clear();
+            _transactionRelations.Clear();
+            _transactionUnrelations.Clear();
+            throw;
+        }
+        finally
+        {
+            try
+            {
+                await transaction.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                try
+                {
+                    await ReleaseExplicitTransactionLeaseAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    _explicitTransaction = null;
+                    _ownsTransaction = false;
+                    _explicitTransactionFailed = false;
+                }
+            }
+        }
+        if (committed)
+        {
+            _recordMutationQueueClosed = true;
+            try
+            {
+                foreach (var changes in committedChangeSets)
+                    await InvokeAfterCommitListenersAsync(changes, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _recordMutationQueueClosed = false;
+            }
+        }
     }
 
     /// <summary>
@@ -233,20 +339,66 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         _queuedUnrelations.Clear();
         _transactionRelations.Clear();
         _transactionUnrelations.Clear();
-        await transaction.Cancel(ct).ConfigureAwait(false);
-        await transaction.DisposeAsync().ConfigureAwait(false);
-        _explicitTransaction = null;
-        _ownsTransaction = false;
+        _pendingExplicitChangeSets.Clear();
+        _queuedRecordMutations.Clear();
+        _appendedEvents.Clear();
+        _fetchForWritingResults.Clear();
+        _unitOfWork.StreamIds.Clear();
+        var rolledBack = false;
+        try
+        {
+            await transaction.Cancel(CancellationToken.None).ConfigureAwait(false);
+            rolledBack = true;
+        }
+        finally
+        {
+            if (rolledBack)
+            {
+                MarkVersionFencesRolledBack(_queuedVersionFences);
+                MarkVersionFencesRolledBack(_pendingExplicitVersionFences);
+            }
+            else
+            {
+                MarkVersionFencesFailed(_queuedVersionFences);
+                MarkVersionFencesFailed(_pendingExplicitVersionFences);
+            }
+            _queuedVersionFences.Clear();
+            _pendingExplicitVersionFences.Clear();
+            ClearExplicitTransactionFootprints();
+            try
+            {
+                await transaction.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                try
+                {
+                    await ReleaseExplicitTransactionLeaseAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    _explicitTransaction = null;
+                    _ownsTransaction = false;
+                    _explicitTransactionFailed = false;
+                }
+            }
+        }
+        _pendingExplicitChangeSets.Clear();
     }
 
-    /// <summary>
-    /// Called by <see cref="AeroDBTransaction"/> after commit/rollback to clear the session's
-    /// transaction state and return to auto-transact mode.
-    /// </summary>
-    internal void ClearTransaction()
+    private async Task ReleaseExplicitTransactionLeaseAsync()
     {
-        _explicitTransaction = null;
-        _ownsTransaction = false;
+        var lease = _explicitTransactionLease;
+        try
+        {
+            if (lease is not null)
+                await lease.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            if (ReferenceEquals(_explicitTransactionLease, lease))
+                _explicitTransactionLease = null;
+        }
     }
 
     public override IEvents Events
@@ -255,12 +407,70 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         {
             if (_events is null)
             {
-                var inner = new EventStore(Session, Options);
-                _events = new TrackingEventStore(inner, this);
+                _events = new TrackingEventStore(this);
             }
             return _events;
         }
     }
+
+    private async Task<ISurrealDbSession> GetEventMutationSessionAsync(CancellationToken ct)
+    {
+        if (_activeSaveSession is not null)
+            return _activeSaveSession;
+        if (_explicitTransaction is not null)
+            return _explicitTransaction;
+        if (_pendingAutoEventTransaction is not null)
+            return _pendingAutoEventTransaction;
+
+        var coordinated = await EmbeddedTransactionCoordinator.BeginAsync(Session, ct).ConfigureAwait(false);
+        _pendingAutoEventTransaction = coordinated.Transaction;
+        _pendingAutoEventTransactionLease = coordinated.Lease;
+        return _pendingAutoEventTransaction;
+    }
+
+    private async Task DiscardPendingAutoEventChangesAsync()
+    {
+        var transaction = _pendingAutoEventTransaction;
+        var lease = _pendingAutoEventTransactionLease;
+        try
+        {
+            if (transaction is not null)
+                await transaction.Cancel(CancellationToken.None).ConfigureAwait(false);
+        }
+        finally
+        {
+            try
+            {
+                if (transaction is not null)
+                    await transaction.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                try
+                {
+                    if (lease is not null)
+                        await lease.DisposeAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (ReferenceEquals(_pendingAutoEventTransaction, transaction))
+                    {
+                        _pendingAutoEventTransaction = null;
+                        _pendingAutoEventTransactionLease = null;
+                    }
+
+                    _appendedEvents.Clear();
+                    _fetchForWritingResults.Clear();
+                    _unitOfWork.StreamIds.Clear();
+                }
+            }
+        }
+    }
+
+    private Task DiscardFailedDirectEventMutationAsync()
+        => _activeSaveSession is null && _explicitTransaction is null
+            ? DiscardPendingAutoEventChangesAsync()
+            : Task.CompletedTask;
 
     /// <summary>
     /// Routes <see cref="ProjectionLifecycle.Live"/> projections through event replay
@@ -296,6 +506,20 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         ArgumentNullException.ThrowIfNull(entity);
         RequestCount++;
 
+        // Store is an upsert operation. When the entity was materialized by this
+        // session, preserve that provenance and queue an update so optimistic
+        // concurrency compares the captured database version. A newly-created
+        // entity remains an add, including repeated Store calls before the first
+        // save.
+        var alreadyQueued = _unitOfWork.Operations.Any(
+            operation => ReferenceEquals(operation.Entity, entity));
+        if (operationType == OperationType.Added
+            && !alreadyQueued
+            && HasTrackedOriginalVersion(entity))
+        {
+            operationType = OperationType.Modified;
+        }
+
         // If conjoined tenancy is active and the entity has a TenantId property, set it
         // DatabasePerTenant isolates at the database level — no entity-level tenant ID needed.
         if (!string.IsNullOrEmpty(TenantId) && Options.TenancyStyle == TenancyStyle.Conjoined)
@@ -330,7 +554,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         }
 
         // Track original version for optimistic concurrency
-        if (UseOptimisticConcurrency)
+        if (UseOptimisticConcurrencyFor(typeof(T)))
             TrackOriginalVersion(entity);
 
         // Populate identity map when identity tracking is enabled
@@ -368,7 +592,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     /// </summary>
     internal void TrackVersion<T>(T entity) where T : class
     {
-        if (UseOptimisticConcurrency)
+        if (UseOptimisticConcurrencyFor(typeof(T)))
             TrackOriginalVersion(entity);
     }
 
@@ -463,12 +687,15 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     public async Task<long> DeleteWhere<T>(System.Linq.Expressions.Expression<Func<T, bool>> predicate, CancellationToken ct = default) where T : class
     {
         EncryptedQueryGuard.Validate(predicate, Options.Schema);
-        var (mappedDatabase, table) = MetadataDispatch.GetSchemaTarget(typeof(T), Options.Schema);
+        var (_, table) = MetadataDispatch.GetSchemaTarget(typeof(T), Options.Schema);
         var (whereClause, parameters) = BuildMutationWhereClause(predicate);
         var sql = $"DELETE FROM {table} WHERE {whereClause};";
-        var targetSession = await GetSessionForSchemaAsync(mappedDatabase, ct).ConfigureAwait(false);
-        var response = await targetSession.RawQuery(sql, parameters, ct).ConfigureAwait(false);
-        response.EnsureAllOks();
+        var response = await ExecuteImmediateMutationAsync(
+                typeof(T),
+                (targetSession, cancellationToken) => EmbeddedTransactionRawQuery
+                    .ExecuteAsync(targetSession, sql, parameters, cancellationToken),
+                ct)
+            .ConfigureAwait(false);
         return response.Count;
     }
 
@@ -513,23 +740,46 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         Type entityType,
         ICollection<string> clauses,
         IDictionary<string, object?> parameters)
+        => ApplyTenantMutationFilter(entityType, Options, TenantId, clauses, parameters);
+
+    /// <summary>
+    /// Applies the fail-closed, parameter-bound tenant policy required for a
+    /// destructive mutation. Read-query tenant filtering is intentionally not
+    /// reused because an unscoped read may be valid while an unscoped mutation
+    /// of a multi-tenanted type is not.
+    /// </summary>
+    internal static void ApplyTenantMutationFilter(
+        Type entityType,
+        StoreOptions options,
+        string? tenantId,
+        ICollection<string> clauses,
+        IDictionary<string, object?> parameters)
     {
-        if (!TryGetTenantMutationField(entityType, out var tenantField))
+        ArgumentNullException.ThrowIfNull(entityType);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(clauses);
+        ArgumentNullException.ThrowIfNull(parameters);
+
+        if (!TryGetTenantMutationField(entityType, options, tenantId, out var tenantField))
             return;
 
         const string parameterName = "__sable_mutation_tenant";
-        parameters[parameterName] = TenantId;
+        parameters[parameterName] = tenantId;
         clauses.Add($"{tenantField} = ${parameterName}");
     }
 
-    private bool TryGetTenantMutationField(Type entityType, out string tenantField)
+    private static bool TryGetTenantMutationField(
+        Type entityType,
+        StoreOptions options,
+        string? tenantId,
+        out string tenantField)
     {
         tenantField = "";
-        if (Options.TenancyStyle == TenancyStyle.DatabasePerTenant)
+        if (options.TenancyStyle == TenancyStyle.DatabasePerTenant)
             return false;
 
-        var mapping = Options.Schema.Mappings.GetValueOrDefault(entityType);
-        if (mapping?.IsMultiTenanted == true && string.IsNullOrWhiteSpace(TenantId))
+        var mapping = options.Schema.Mappings.GetValueOrDefault(entityType);
+        if (mapping?.IsMultiTenanted == true && string.IsNullOrWhiteSpace(tenantId))
         {
             throw new InvalidOperationException(
                 $"A tenant-scoped session is required to mutate multi-tenanted document " +
@@ -544,17 +794,17 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                 "string TenantId property before it can be mutated.");
         }
 
-        if (string.IsNullOrWhiteSpace(TenantId) || !hasTenantId)
+        if (string.IsNullOrWhiteSpace(tenantId) || !hasTenantId)
             return false;
 
-        tenantField = MetadataDispatch.GetFieldName(entityType, "TenantId", Options.Schema);
+        tenantField = MetadataDispatch.GetFieldName(entityType, "TenantId", options.Schema);
         return true;
     }
 
     private void ValidateHardDeleteTenant(object entity)
     {
         var entityType = entity.GetType();
-        if (!TryGetTenantMutationField(entityType, out _))
+        if (!TryGetTenantMutationField(entityType, Options, TenantId, out _))
             return;
 
         var entityTenant = entityType
@@ -575,7 +825,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         ISurrealDbSession targetSession,
         CancellationToken cancellationToken)
     {
-        if (!TryGetTenantMutationField(entityType, out var tenantField))
+        if (!TryGetTenantMutationField(entityType, Options, TenantId, out var tenantField))
         {
             await targetSession.Delete(recordId, cancellationToken).ConfigureAwait(false);
             return;
@@ -586,7 +836,8 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             ["__sable_delete_record"] = recordId,
             ["__sable_delete_tenant"] = TenantId
         };
-        var response = await targetSession.RawQuery(
+        var response = await EmbeddedTransactionRawQuery.ExecuteAsync(
+                targetSession,
                 $"DELETE $__sable_delete_record " +
                 $"WHERE {tenantField} = $__sable_delete_tenant;",
                 parameters,
@@ -605,6 +856,15 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
 
     public void ClearChanges()
     {
+        if (_explicitTransactionFailed)
+        {
+            throw new InvalidOperationException(
+                "The active transaction failed and must be rolled back before pending changes can be cleared.");
+        }
+
+        if (_pendingAutoEventTransaction is not null)
+            DiscardPendingAutoEventChangesAsync().GetAwaiter().GetResult();
+
         _unitOfWork.Clear();
         _appendedEvents.Clear();
         _queuedPatches.Clear();
@@ -614,6 +874,9 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         _transactionUnrelations.Clear();
         _queuedStorageOperations.Clear();
         QueuedSqlCommands.Clear();
+        _queuedRecordMutations.Clear();
+        MarkVersionFencesRolledBack(_queuedVersionFences);
+        _queuedVersionFences.Clear();
         _expectedVersions.Clear();
         _expectedRevisions.Clear();
         _tryUpdateRevisions.Clear();
@@ -623,19 +886,36 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
 
     public async Task<int> SaveChangesAsync(CancellationToken token = default)
     {
+        if (_explicitTransactionFailed)
+        {
+            throw new InvalidOperationException(
+                "The active transaction failed a version fence or save operation and cannot accept more changes. " +
+                "Roll it back before continuing.");
+        }
+
         var ct = token;
+        _recordMutationQueueClosed = false;
         RequestCount++;
         var count = _unitOfWork.Operations.Count;
         if (count == 0 && _appendedEvents.Count == 0 && _queuedPatches.Count == 0
             && _queuedRelations.Count == 0 && _queuedUnrelations.Count == 0
             && _fetchForWritingResults.Count == 0
-            && _queuedStorageOperations.Count == 0 && QueuedSqlCommands.Count == 0) return 0;
+            && _queuedStorageOperations.Count == 0 && QueuedSqlCommands.Count == 0
+            && _queuedVersionFences.Count == 0
+            && _queuedRecordMutations.Count == 0
+            && _pendingAutoEventTransaction is null) return 0;
 
         ResolvedLogger.LogInformation("SaveChangesAsync: committing {EntityCount} entities and {EventCount} events",
             count, _appendedEvents.Count);
 
         // Snapshots for IChangeSet in AfterCommitAsync
-        var committedOperations = _unitOfWork.Operations.ToArray();
+        Operation[] committedOperations = _unitOfWork.Operations.ToArray();
+        var versionFenceSnapshot = _queuedVersionFences.ToArray();
+        var hasOpaqueQueuedWork = _queuedPatches.Count > 0
+            || _queuedStorageOperations.Count > 0
+            || QueuedSqlCommands.Count > 0
+            || _queuedRelations.Count > 0
+            || _queuedUnrelations.Count > 0;
         (string StreamId, object Event)[] appendedEventSnapshot = [];
         int graphOpCount = 0;
 
@@ -643,21 +923,33 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         // SurrealDB cannot span multiple databases in a single transaction,
         // so we reject cross-database batches up front.
         // This check must happen BEFORE the try/catch so the exception is not wrapped.
-        var dbGroups = _unitOfWork.Operations
-            .GroupBy(op => MetadataDispatch.GetSchemaTarget(op.EntityType, Options.Schema).Database)
+        ValidateVersionFenceOperationOverlap(ActiveVersionFences);
+        ValidateVersionFenceSessionScope(ActiveVersionFences);
+
+        var databaseTargets = _unitOfWork.Operations
+            .Select(op => MetadataDispatch.GetSchemaTarget(op.EntityType, Options.Schema).Database)
+            .Concat(versionFenceSnapshot.Select(fence => fence.Database))
+            .Concat(_queuedRecordMutations.Select(_ => (string?)null))
+            .GroupBy(NormalizeDatabase, StringComparer.Ordinal)
+            .Select(group => group.Any(database => database is null) ? null : group.First())
             .ToList();
 
-        if (dbGroups.Count > 1)
+        if (databaseTargets.Count > 1)
         {
             var dbNames = string.Join(", ",
-                dbGroups.Select(g => $"'{g.Key ?? Options.Database ?? "test"}'"));
+                databaseTargets.Select(database => $"'{database ?? Options.Database ?? "test"}'"));
             throw new InvalidOperationException(
                 $"Cross-database transactions are not supported. " +
                 $"Unit of work spans multiple databases: {dbNames}");
         }
 
         // Resolve the target session for this database (null = default database)
-        var targetSchemaName = dbGroups.Count > 0 ? dbGroups[0].Key : null;
+        var targetSchemaName = databaseTargets.Count > 0 ? databaseTargets[0] : null;
+
+        // BeginTransaction[Async] is created from the session's default database.
+        // Never replace a schema-routed session with that transaction: doing so
+        // would execute the unit of work against the wrong physical database.
+        ValidateExplicitTransactionDatabaseTarget(targetSchemaName);
 
         // Unrelation validation: RecordId table names embed their own database routing,
         // so cross-DB unrelation is verified at the SurrealDB level. We do not
@@ -668,7 +960,8 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         {
             var relTargets = _queuedRelations
                 .Select(r => MetadataDispatch.GetSchemaTarget(r.EdgeType, Options.Schema).Database)
-                .Distinct()
+                .GroupBy(NormalizeDatabase, StringComparer.Ordinal)
+                .Select(group => group.Any(database => database is null) ? null : group.First())
                 .ToList();
             if (relTargets.Count > 1)
             {
@@ -677,63 +970,125 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                     $"Cross-database graph operations are not supported. Queued relations span multiple databases: {relDbNames}");
             }
             var relTarget = relTargets[0];
-            if (relTarget != targetSchemaName)
+            if (!string.Equals(NormalizeDatabase(relTarget), NormalizeDatabase(targetSchemaName), StringComparison.Ordinal))
             {
                 throw new InvalidOperationException(
                     $"Cross-database operations are not supported. Documents target '{targetSchemaName}', but queued relations target '{relTarget}'.");
             }
         }
 
+        _isSavingChanges = true;
         try
         {
-            // BeforeSaveChangesAsync hooks (store + session level)
-            if (Options.Listeners.Count > 0)
-            {
-                foreach (var listener in Options.Listeners)
-                    await listener.BeforeSaveChangesAsync(this, ct).ConfigureAwait(false);
-            }
-            if (SessionListeners.Count > 0)
-            {
-                foreach (var listener in SessionListeners)
-                    await listener.BeforeSaveChangesAsync(this, ct).ConfigureAwait(false);
-            }
-
             var targetSession = await GetWriteSessionForSchemaAsync(targetSchemaName, ct).ConfigureAwait(false);
 
             // Begin SurrealDB transaction — all per-entity operations on this session
             // participate because they share the underlying connection.
             SurrealDbTransaction? tx = null;
+            IAsyncDisposable? transactionLease = null;
             bool ownsTx = false;
+            bool commitAttempted = false;
 
             if (_explicitTransaction != null)
             {
                 // Use the explicit transaction — caller manages commit/rollback.
                 // Operations run inside the explicit transaction scope.
                 // Do NOT commit/cancel at the end — caller will do it.
+                targetSession = _explicitTransaction;
+            }
+            else if (_pendingAutoEventTransaction != null)
+            {
+                if (targetSchemaName is not null)
+                {
+                    await DiscardPendingAutoEventChangesAsync().ConfigureAwait(false);
+                    throw new InvalidOperationException(
+                        "Pending event changes cannot be combined with documents targeting a different database session.");
+                }
+
+                tx = _pendingAutoEventTransaction;
+                transactionLease = _pendingAutoEventTransactionLease;
+                ownsTx = true;
+                if (tx is not null)
+                    targetSession = tx;
             }
             else
             {
-                tx = await targetSession.BeginTransaction(ct).ConfigureAwait(false);
+                var coordinated = await EmbeddedTransactionCoordinator.BeginAsync(targetSession, ct).ConfigureAwait(false);
+                tx = coordinated.Transaction;
+                transactionLease = coordinated.Lease;
                 ownsTx = true;
 
-                if (!UsesEmbeddedTransport && tx is not null)
+                if (tx is not null)
                     targetSession = tx;
             }
 
+            _activeSaveSession = targetSession;
+
             try
             {
-                // Phase 1: Optimistic concurrency checks (Modified entities only)
+                if (versionFenceSnapshot.Length > 0
+                    && tx is null
+                    && _explicitTransaction is null)
+                {
+                    throw new InvalidOperationException(
+                        "Document version fences require an active SurrealDB transaction.");
+                }
+
+                // BeforeSaveChangesAsync hooks (store + session level)
+                if (Options.Listeners.Count > 0)
+                {
+                    foreach (var listener in Options.Listeners)
+                        await listener.BeforeSaveChangesAsync(this, ct).ConfigureAwait(false);
+                }
+                if (SessionListeners.Count > 0)
+                {
+                    foreach (var listener in SessionListeners)
+                        await listener.BeforeSaveChangesAsync(this, ct).ConfigureAwait(false);
+                }
+
+                hasOpaqueQueuedWork |= _queuedPatches.Count > 0
+                    || _queuedStorageOperations.Count > 0
+                    || QueuedSqlCommands.Count > 0
+                    || _queuedRelations.Count > 0
+                    || _queuedUnrelations.Count > 0;
+                // Listeners are allowed to add ordinary document work. Capture the
+                // live set so explicit-transaction history and change sets describe
+                // what will actually execute, not the pre-listener snapshot.
+                committedOperations = _unitOfWork.Operations.ToArray();
+                count = committedOperations.Length;
+                if (committedOperations.Any(operation => !string.Equals(
+                        NormalizeDatabase(MetadataDispatch.GetSchemaTarget(operation.EntityType, Options.Schema).Database),
+                        NormalizeDatabase(targetSchemaName),
+                        StringComparison.Ordinal)))
+                {
+                    throw new InvalidOperationException(
+                        "Cross-database transactions are not supported. A save listener queued work for another database.");
+                }
+
+                // Phase 0.5: Apply mutating version fences before any ordinary document
+                // writes. A later failure rolls the increments back with the transaction.
+                if (versionFenceSnapshot.Length > 0)
+                {
+                    ValidateVersionFenceOperationOverlap(ActiveVersionFences);
+                    ValidateVersionFenceSessionScope(ActiveVersionFences);
+                    await ApplyVersionFencesAsync(versionFenceSnapshot, targetSession, ct).ConfigureAwait(false);
+                }
+
+                // Phase 1: Optimistic concurrency checks (Modified / Update entities)
                 // Runs before any mutations so we fail-fast if a conflict exists.
                 HashSet<object>? revisionSkipOps = null;
-                if ((UseOptimisticConcurrency || _expectedVersions.Count > 0 || _expectedRevisions.Count > 0) && count > 0)
+                if ((_unitOfWork.Operations.Any(op => UseOptimisticConcurrencyFor(op.EntityType))
+                        || _expectedVersions.Count > 0
+                        || _expectedRevisions.Count > 0)
+                    && count > 0)
                 {
                     revisionSkipOps = new HashSet<object>();
                     foreach (var op in _unitOfWork.Operations)
                     {
-                        if (op.Type == OperationType.Modified)
+                        if (op.Type is OperationType.Modified or OperationType.Update)
                         {
                             // Standard optimistic concurrency check
-                            if (UseOptimisticConcurrency)
+                            if (UseOptimisticConcurrencyFor(op.EntityType))
                                 await CheckConcurrencyAsync(op, targetSession, ct).ConfigureAwait(false);
 
                             // Expected version check (UpdateExpectedVersion)
@@ -743,8 +1098,8 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                                 if (expectedVer != dbVersion)
                                 {
                                     ResolvedLogger.LogWarning(
-                                        "Expected version mismatch on {Type} (id={Id}): expected {Expected}, found {Actual}",
-                                        op.EntityType.Name, GetEntityId(op.Entity), expectedVer, dbVersion);
+                                        "Expected version mismatch on {Type}: expected {Expected}, found {Actual}",
+                                        op.EntityType.Name, expectedVer, dbVersion);
                                     throw new ConcurrencyException(op.EntityType, GetEntityId(op.Entity) ?? "?", expectedVer, dbVersion);
                                 }
                             }
@@ -760,14 +1115,14 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                                         // Skip this entity — don't throw, just leave it out
                                         revisionSkipOps.Add(op.Entity);
                                         ResolvedLogger.LogDebug(
-                                            "TryUpdateRevision: revision mismatch on {Type} (id={Id}), skipping",
-                                            op.EntityType.Name, GetEntityId(op.Entity));
+                                            "TryUpdateRevision: revision mismatch on {Type}, skipping",
+                                            op.EntityType.Name);
                                     }
                                     else
                                     {
                                         ResolvedLogger.LogWarning(
-                                            "Revision mismatch on {Type} (id={Id}): expected {Expected}, found {Actual}",
-                                            op.EntityType.Name, GetEntityId(op.Entity), expectedRev, dbVersion);
+                                            "Revision mismatch on {Type}: expected {Expected}, found {Actual}",
+                                            op.EntityType.Name, expectedRev, dbVersion);
                                         throw new ConcurrencyException(op.EntityType, GetEntityId(op.Entity) ?? "?", expectedRev, dbVersion);
                                     }
                                 }
@@ -785,13 +1140,13 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                     cleanOps = new HashSet<Operation>();
                     foreach (var op in _unitOfWork.Operations)
                     {
-                        if (op.Type == OperationType.Modified)
+                        if (op.Type is OperationType.Modified or OperationType.Update)
                         {
                             var opId = GetEntityId(op.Entity);
                             if (opId is not null && !HasChanged(op.EntityType, opId, op.Entity))
                             {
                                 cleanOps.Add(op);
-                                ResolvedLogger.LogDebug("Skipping {Type} {Id}: no changes detected (dirty tracking)", op.EntityType.Name, opId);
+                                ResolvedLogger.LogDebug("Skipping {Type}: no changes detected (dirty tracking)", op.EntityType.Name);
                             }
                         }
                     }
@@ -799,11 +1154,12 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
 
                 // Phase 2: Increment version fields on all entities before persisting.
                 // Skip clean dirty-tracked ops (handled in Phase 1.5).
-                if (UseOptimisticConcurrency && count > 0)
+                if (count > 0)
                 {
                     foreach (var op in _unitOfWork.Operations)
                     {
-                        if (op.Type is OperationType.Added or OperationType.Modified
+                        if (op.Type is OperationType.Added or OperationType.Modified or OperationType.Update
+                            && UseOptimisticConcurrencyFor(op.EntityType)
                             && (cleanOps is null || !cleanOps.Contains(op)))
                             IncrementVersion(op.Entity);
                     }
@@ -877,6 +1233,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                                             targetSession,
                                             $"UPSERT {addedIdentity.Literal} CONTENT",
                                             op.Entity,
+                                            requireRecordResult: true,
                                             ct).ConfigureAwait(false);
                                     }
                                 }
@@ -929,6 +1286,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                                             targetSession,
                                             $"UPSERT {modifiedIdentity.Literal} MERGE",
                                             op.Entity,
+                                            requireRecordResult: true,
                                             ct).ConfigureAwait(false);
                                     }
                                 }
@@ -948,6 +1306,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                                         targetSession,
                                         $"CREATE {insertIdentity.Literal} CONTENT",
                                         op.Entity,
+                                        requireRecordResult: true,
                                         ct).ConfigureAwait(false);
                                 }
                                 else
@@ -978,6 +1337,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                                         targetSession,
                                         $"UPDATE {updateIdentity.Literal} MERGE",
                                         op.Entity,
+                                        requireRecordResult: false,
                                         ct).ConfigureAwait(false);
                                 }
                                 break;
@@ -1034,6 +1394,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                                             targetSession,
                                             $"UPSERT {softDeleteIdentity.Literal} MERGE",
                                             op.Entity,
+                                            requireRecordResult: true,
                                             ct).ConfigureAwait(false);
                                     }
                                 }
@@ -1190,6 +1551,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                                                 targetSession,
                                                 $"UPSERT {projectedIdentity.Literal} MERGE",
                                                 op.Entity,
+                                                requireRecordResult: true,
                                                 ct).ConfigureAwait(false);
                                         }
                                         else
@@ -1301,57 +1663,156 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                         await listener.BeforeCommitAsync(this, ct).ConfigureAwait(false);
                 }
 
+                _recordMutationQueueClosed = true;
+                var recordMutationSnapshot = _queuedRecordMutations.ToArray();
+                ValidateVersionFenceOperationOverlap(ActiveVersionFences);
+                ValidateVersionFenceSessionScope(ActiveVersionFences);
+                ValidateRecordMutationsAgainstFences(recordMutationSnapshot, ActiveVersionFences);
+                if (recordMutationSnapshot.Length > 0
+                    && !string.Equals(
+                        NormalizeDatabase(targetSchemaName),
+                        NormalizeDatabase(null),
+                        StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException(
+                        "Cross-database transactions are not supported. Validated record mutations target the session default database.");
+                }
+                _queuedRecordMutations.Clear();
+                await ExecuteRecordMutationsAsync(recordMutationSnapshot, targetSession, ct).ConfigureAwait(false);
+                if (_explicitTransaction is not null)
+                    RecordExplicitMutationFootprints(recordMutationSnapshot);
+                count += recordMutationSnapshot.Length;
+
                 if (ownsTx && tx is not null)
                 {
-                    await tx.Commit(ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    commitAttempted = true;
+                    await CommitWithOutcomeAsync(tx, ct).ConfigureAwait(false);
+                    MarkVersionFencesCommitted(versionFenceSnapshot);
                 }
             }
             catch
             {
-                if (ownsTx && tx is not null)
+                MarkVersionFencesFailed(versionFenceSnapshot);
+                if (_explicitTransaction is not null)
                 {
-                    await tx.Cancel(ct).ConfigureAwait(false);
+                    MarkVersionFencesFailed(_pendingExplicitVersionFences);
+                    _explicitTransactionFailed = true;
                 }
+
+                if (ownsTx && tx is not null && !commitAttempted)
+                {
+                    var rolledBack = false;
+                    try
+                    {
+                        await tx.Cancel(CancellationToken.None).ConfigureAwait(false);
+                        rolledBack = true;
+                    }
+                    finally
+                    {
+                        if (rolledBack)
+                            MarkVersionFencesRolledBack(versionFenceSnapshot);
+                        if (ReferenceEquals(_pendingAutoEventTransaction, tx))
+                        {
+                            _appendedEvents.Clear();
+                            _fetchForWritingResults.Clear();
+                            _unitOfWork.StreamIds.Clear();
+                        }
+                        if (_explicitTransaction is null)
+                            _queuedVersionFences.Clear();
+                    }
+                }
+                if (_explicitTransaction is null)
+                    _queuedVersionFences.Clear();
                 throw;
+            }
+            finally
+            {
+                try
+                {
+                    if (ownsTx && tx is not null)
+                    {
+                        try
+                        {
+                            await tx.DisposeAsync().ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            try
+                            {
+                                if (transactionLease is not null)
+                                    await transactionLease.DisposeAsync().ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                if (ReferenceEquals(_pendingAutoEventTransaction, tx))
+                                {
+                                    _pendingAutoEventTransaction = null;
+                                    _pendingAutoEventTransactionLease = null;
+                                }
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    _activeSaveSession = null;
+                }
             }
 
             // AfterCommitAsync hooks (called only after successful commit)
+            if (_explicitTransaction is not null)
+            {
+                _pendingExplicitVersionFences.AddRange(versionFenceSnapshot);
+                RecordExplicitWriteFootprints(committedOperations);
+                _explicitTransactionHasOpaqueOperation |= hasOpaqueQueuedWork;
+            }
+            _queuedVersionFences.Clear();
+
             var committedChanges = new ChangeSet
             {
                 Operations = committedOperations,
                 AppendedEvents = appendedEventSnapshot,
                 Updated = committedOperations.Where(op => op.Type == OperationType.Modified).Select(op => op.Entity).ToArray(),
                 Inserted = committedOperations.Where(op => op.Type == OperationType.Added).Select(op => op.Entity).ToArray(),
-                Deleted = committedOperations.Where(op => op.Type is OperationType.Deleted or OperationType.SoftDeleted).Select(op => op.Entity).ToArray()
+                Deleted = committedOperations.Where(op => op.Type is OperationType.Deleted or OperationType.SoftDeleted).Select(op => op.Entity).ToArray(),
+                VersionFences = versionFenceSnapshot
             };
-            if (Options.Listeners.Count > 0)
+            try
             {
-                foreach (var listener in Options.Listeners)
-                    await listener.AfterCommitAsync(this, committedChanges, ct).ConfigureAwait(false);
+                if (_explicitTransaction is not null)
+                    _pendingExplicitChangeSets.Add(committedChanges);
+                else
+                    await InvokeAfterCommitListenersAsync(committedChanges, ct).ConfigureAwait(false);
             }
-            if (SessionListeners.Count > 0)
+            finally
             {
-                foreach (var listener in SessionListeners)
-                    await listener.AfterCommitAsync(this, committedChanges, ct).ConfigureAwait(false);
+                // Complete normal save housekeeping even if an acknowledged
+                // commit's callback faults. Keep callback visibility unchanged.
+                if (IsDirtyTracking)
+                {
+                    foreach (var typeMap in IdentityMap.Values)
+                        typeMap.Clear();
+                    ClearSnapshots();
+                }
             }
 
-            var resultCount = count > 0 ? count : appendedEventSnapshot.Length + graphOpCount;
-
-            // Clear identity map and snapshots after successful save
-            if (IsDirtyTracking)
-            {
-                foreach (var typeMap in IdentityMap.Values)
-                    typeMap.Clear();
-                ClearSnapshots();
-            }
+            var resultCount = count + versionFenceSnapshot.Length;
+            if (resultCount == 0)
+                resultCount = appendedEventSnapshot.Length + graphOpCount;
 
             ResolvedLogger.LogInformation("SaveChangesAsync: committed {Count} changes", resultCount);
             return resultCount;
         }
         catch (Exception ex) when (ex is not ConcurrencyException
-                                   && ex is not SableEncryptionException)
+                                   && ex is not SableEncryptionException
+                                   && ex is not OperationCanceledException
+                                   && ex is not CommitOutcomeUnknownException
+                                   && ex is not PostCommitCallbackException)
         {
-            ResolvedLogger.LogError(ex, "SaveChangesAsync failed");
+            // Provider errors can contain SQL, values, identifiers and credentials.
+            // Preserve the cause for callers, but never attach it to a log event.
+            ResolvedLogger.LogError("SaveChangesAsync failed ({ExceptionType})", ex.GetType().Name);
             throw new InvalidOperationException("Failed to save changes.", ex);
         }
         catch (ConcurrencyException)
@@ -1359,6 +1820,45 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             // Let concurrency exceptions bubble up unwrapped so callers
             // can catch them directly.
             throw;
+        }
+        finally
+        {
+            _isSavingChanges = false;
+            _recordMutationQueueClosed = false;
+        }
+    }
+
+    private static async Task CommitWithOutcomeAsync(SurrealDbTransaction transaction, CancellationToken ct)
+    {
+        try
+        {
+            await transaction.Commit(ct).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is OperationCanceledException or TimeoutException
+            or System.IO.IOException or System.Net.Http.HttpRequestException
+            or System.Net.WebSockets.WebSocketException)
+        {
+            // Once the driver is called, transport failure cannot prove rollback.
+            // Confirmed server rejections and post-commit callbacks are outside this filter.
+            throw new CommitOutcomeUnknownException(exception);
+        }
+    }
+
+    private async Task InvokeAfterCommitListenersAsync(IChangeSet changes, CancellationToken ct)
+    {
+        // Both callers invoke this only after an acknowledged database commit.
+        // A callback cancellation must not turn that success into a canceled save.
+        try
+        {
+            foreach (var listener in Options.Listeners)
+                await listener.AfterCommitAsync(this, changes, ct).ConfigureAwait(false);
+
+            foreach (var listener in SessionListeners)
+                await listener.AfterCommitAsync(this, changes, ct).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            throw new PostCommitCallbackException(exception);
         }
     }
 
@@ -1473,7 +1973,8 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         var surql = $"SELECT {versionField} FROM {DocumentIdentityResolver.FormatRecordIdLiteral(recordId)};";
         var response = await session.RawQuery(surql, null, ct).ConfigureAwait(false);
 
-        if (response.HasErrors || response.Count == 0)
+        response.EnsureAllOks();
+        if (response.Count == 0)
             return -1;
 
         return ReadVersionFromResponse(response, versionField, fallback: -1);
@@ -1518,26 +2019,23 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         var surql = $"SELECT {versionField} FROM {DocumentIdentityResolver.FormatRecordIdLiteral(recordId)};";
         var response = await session.RawQuery(surql, null, ct).ConfigureAwait(false);
 
-        if (response.HasErrors)
-        {
-            ResolvedLogger.LogWarning("Skipping concurrency check for {Type}/{Id}: RawQuery returned errors",
-                op.EntityType.Name, id);
-            return;
-        }
+        // A database error must never disable optimistic concurrency. Let the
+        // driver surface its typed/generic response exception and fail closed.
+        response.EnsureAllOks();
 
         var dbVersion = ReadVersionFromResponse(response, versionField, fallback: 0);
 
         if (expectedVersion != dbVersion)
         {
             ResolvedLogger.LogWarning(
-                "Concurrency conflict on {Type} (id={Id}): expected version {Expected}, found {Actual}",
-                op.EntityType.Name, id, expectedVersion, dbVersion);
+                "Concurrency conflict on {Type}: expected version {Expected}, found {Actual}",
+                op.EntityType.Name, expectedVersion, dbVersion);
 
             throw new ConcurrencyException(op.EntityType, id, expectedVersion, dbVersion);
         }
 
-        ResolvedLogger.LogDebug("Concurrency check passed for {Type} (id={Id}): version {Version}",
-            op.EntityType.Name, id, dbVersion);
+        ResolvedLogger.LogDebug("Concurrency check passed for {Type}: version {Version}",
+            op.EntityType.Name, dbVersion);
     }
 
     private static long ReadVersionFromResponse(
@@ -1588,48 +2086,23 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     }
 
     /// <summary>
-    /// Creates an entity in SurrealDB using <c>Session.Create&lt;T&gt;</c> with the
-    /// correct runtime type, ensuring all properties (including version fields)
-    /// are serialized by the CBOR serializer.
+    /// Creates an entity in SurrealDB with the canonical parameter-bound literal
+    /// writer so native values, including binary fields, retain their storage shape.
     /// </summary>
     private async Task<object?> CreateEntityAsync(Operation op, string table, ISurrealDbSession session, CancellationToken ct)
     {
         if (EncryptedFieldResolver.HasEncryptedFields(op.EntityType, Options.Schema))
             throw new SableEncryptedDocumentRequiresIdException(op.EntityType);
 
-        if (TryBuildSurrealQlObjectLiteral(op.Entity, out var literal))
-        {
-            var response = await ExecuteRawWriteAsync(
-                session,
-                $"CREATE {table} CONTENT {literal}",
-                null,
-                ct).ConfigureAwait(false);
-            ThrowIfRawQueryFailed(response);
-            return DeserializeCreatedEntity(response, op.EntityType);
-        }
-
-        try
-        {
-            // Use dynamic dispatch to invoke the correct generic Create<T> overload.
-            // This avoids reflection issues with Task<T>.Result property.
-            dynamic dynSession = session;
-            dynamic dynEntity = op.Entity;
-            return await dynSession.Create(table, dynEntity, ct).ConfigureAwait(false);
-        }
-        catch
-        {
-            // Fallback to reflection-based Create for types not supported by dynamic dispatch
-            if (CreateMethod is null)
-                return await session.Create(table, op.Entity, ct).ConfigureAwait(false);
-
-            var genericCreate = CreateMethod.MakeGenericMethod(op.EntityType);
-            var rawResult = genericCreate.Invoke(session, [table, op.Entity, ct]);
-            if (rawResult is not Task task) return null;
-
-            await task.ConfigureAwait(false);
-            var resultProp = task.GetType().GetProperty("Result");
-            return resultProp?.GetValue(task);
-        }
+        var protectedLiteral = await BuildSurrealQlObjectLiteralAsync(op.Entity, ct).ConfigureAwait(false);
+        var response = await ExecuteRawWriteAsync(
+            session,
+            $"CREATE {table} CONTENT {protectedLiteral.Literal}",
+            protectedLiteral.Parameters,
+            ct).ConfigureAwait(false);
+        ThrowIfRawQueryFailed(response);
+        RequireSingleRecordWriteResult(response);
+        return DeserializeCreatedEntity(response, op.EntityType);
     }
 
     /// <summary>
@@ -1641,6 +2114,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         ISurrealDbSession session,
         string statementPrefix,
         object entity,
+        bool requireRecordResult,
         CancellationToken ct)
     {
         SurrealDbResponse response;
@@ -1655,6 +2129,8 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         ThrowIfRawQueryFailed(
             response,
             EncryptedFieldResolver.HasEncryptedFields(entity.GetType(), Options.Schema));
+        if (requireRecordResult)
+            RequireSingleRecordWriteResult(response);
     }
 
     private bool TryBuildSurrealQlObjectLiteral(object entity, out string literal)
@@ -1695,9 +2171,25 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             : $"CREATE {table} CONTENT {literal};";
     }
 
+    internal async ValueTask<(string Sql, IReadOnlyDictionary<string, object?>? Parameters)> BuildBulkCreateStatementAsync(
+        object entity,
+        string table,
+        string parameterPrefix,
+        CancellationToken cancellationToken)
+    {
+        GenerateGuidIdentityIfEmpty(entity);
+        var literal = await BuildSurrealQlObjectLiteralAsync(entity, cancellationToken, parameterPrefix)
+            .ConfigureAwait(false);
+        var sql = DocumentIdentityResolver.TryResolve(entity, table, Options.Schema, out var identity)
+            ? $"CREATE {identity.Literal} CONTENT {literal.Literal};"
+            : $"CREATE {table} CONTENT {literal.Literal};";
+        return (sql, literal.Parameters);
+    }
+
     private async ValueTask<ProtectedSurrealQlLiteral> BuildSurrealQlObjectLiteralAsync(
         object entity,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string parameterPrefix = "")
     {
         var entityType = entity.GetType();
         var recordId = GetEntityId(entity);
@@ -1710,13 +2202,33 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         var protectedValues = await EncryptedDocumentTransformer
             .ProtectFieldsAsync(entity, recordId ?? string.Empty, Options, TenantId, cancellationToken)
             .ConfigureAwait(false);
+        var mapping = Options.Schema.Mappings.GetValueOrDefault(entityType);
+        var relationshipByMember = mapping?.GetRelationshipMappings()
+            .Where(relationship => relationship.ClrMemberName is not null
+                                   && relationship.StorageKind == RelationshipStorageKind.RecordLink)
+            .ToDictionary(relationship => relationship.ClrMemberName!, StringComparer.Ordinal);
+
+        // Generated storage clones binary values. Keep encrypted documents on
+        // the established protected-field path so plaintext byte arrays are
+        // never copied into an additional generated-storage object before an
+        // envelope override replaces the field.
+        if (!EncryptedFieldResolver.HasEncryptedFields(entityType, Options.Schema)
+            && UsesGeneratedStorageCompatibleSerializer()
+            && (relationshipByMember is null || relationshipByMember.Count == 0)
+            && MetadataRegistry.TryProjectStorage(entity, out var generatedStorage))
+        {
+            return BuildGeneratedStorageLiteral(generatedStorage, protectedValues, parameterPrefix);
+        }
+
+        NativeBinaryParameterShape.ValidateDocumentContract(entityType, CreateNativeBinarySerializerOptions());
         var properties = entityType
             .GetProperties(BindingFlags.Public | BindingFlags.Instance)
-            .Where(p => p is { CanRead: true, CanWrite: true }
+            .Where(p => p.CanRead
+                        && (p.CanWrite || relationshipByMember?.ContainsKey(p.Name) == true)
                         && p.GetIndexParameters().Length == 0
-                        && p.GetCustomAttribute<System.Text.Json.Serialization.JsonIgnoreAttribute>() is null)
+                        && (relationshipByMember?.ContainsKey(p.Name) == true
+                            || p.GetCustomAttribute<System.Text.Json.Serialization.JsonIgnoreAttribute>() is null))
             .ToArray();
-        var mapping = Options.Schema.Mappings.GetValueOrDefault(entityType);
         var identityProperty = mapping?.IdentityProperty ?? "Id";
         var fields = new List<string>(properties.Length);
         var parameters = new Dictionary<string, object?>(StringComparer.Ordinal);
@@ -1726,11 +2238,33 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             if (string.Equals(property.Name, identityProperty, StringComparison.OrdinalIgnoreCase))
                 continue;
 
+            if (relationshipByMember?.TryGetValue(property.Name, out var relationship) == true)
+            {
+                fields.Add($"{relationship.StorageFieldName}: {ToRelationshipLiteral(property.GetValue(entity), relationship)}");
+                continue;
+            }
+
             var fieldName = MetadataDispatch.GetFieldName(entityType, property.Name, Options.Schema);
             if (protectedValues.PropertyOverrides.TryGetValue(property.Name, out var encrypted))
             {
-                var parameterName = $"__sable_protected_{parameters.Count}";
+                var parameterName = CreateParameterName(parameterPrefix, "protected", parameters.Count);
                 parameters[parameterName] = encrypted;
+                fields.Add($"{fieldName}: ${parameterName}");
+            }
+            else if (TryCreateNativeValueParameter(
+                         property.GetValue(entity),
+                         parameters,
+                         out var nativeParameterReference,
+                         parameterPrefix))
+            {
+                fields.Add($"{fieldName}: {nativeParameterReference}");
+            }
+            else if (TryCreateDeepValueParameter(
+                         property.GetValue(entity),
+                         parameters,
+                         out var parameterName,
+                         parameterPrefix))
+            {
                 fields.Add($"{fieldName}: ${parameterName}");
             }
             else
@@ -1741,7 +2275,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
 
         foreach (var additional in protectedValues.AdditionalStorageFields)
         {
-            var parameterName = $"__sable_protected_{parameters.Count}";
+            var parameterName = CreateParameterName(parameterPrefix, "protected", parameters.Count);
             parameters[parameterName] = additional.Value;
             fields.Add($"{additional.Key}: ${parameterName}");
         }
@@ -1749,6 +2283,283 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         return new ProtectedSurrealQlLiteral(
             "{ " + string.Join(", ", fields) + " }",
             parameters.Count == 0 ? null : parameters);
+    }
+
+    private ProtectedSurrealQlLiteral BuildGeneratedStorageLiteral(
+        GeneratedStorageObject storage,
+        ProtectedDocumentValues protectedValues,
+        string parameterPrefix)
+    {
+        var mapping = Options.Schema.Mappings.GetValueOrDefault(storage.SourceType);
+        var identityProperty = mapping?.IdentityProperty ?? "Id";
+        var fields = new List<string>(storage.Properties.Count);
+        var parameters = new Dictionary<string, object?>(StringComparer.Ordinal);
+
+        foreach (var property in storage.Properties)
+        {
+            if (string.Equals(property.ClrPropertyName, identityProperty, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var fieldName = MetadataDispatch.GetFieldName(
+                storage.SourceType,
+                property.ClrPropertyName,
+                Options.Schema);
+            if (protectedValues.PropertyOverrides.TryGetValue(property.ClrPropertyName, out var encrypted))
+            {
+                var encryptedParameter = CreateParameterName(parameterPrefix, "protected", parameters.Count);
+                parameters[encryptedParameter] = encrypted;
+                fields.Add($"{fieldName}: ${encryptedParameter}");
+            }
+            else if (TryCreateGeneratedStorageParameter(property.Value, parameters, out var parameterName, parameterPrefix))
+            {
+                fields.Add($"{fieldName}: ${parameterName}");
+            }
+            else
+            {
+                fields.Add($"{fieldName}: {ToSurrealQlLiteral(property.Value)}");
+            }
+        }
+
+        foreach (var additional in protectedValues.AdditionalStorageFields)
+        {
+            var parameterName = CreateParameterName(parameterPrefix, "protected", parameters.Count);
+            parameters[parameterName] = additional.Value;
+            fields.Add($"{additional.Key}: ${parameterName}");
+        }
+
+        return new ProtectedSurrealQlLiteral(
+            "{ " + string.Join(", ", fields) + " }",
+            parameters.Count == 0 ? null : parameters);
+    }
+
+    private bool TryCreateGeneratedStorageParameter(
+        object? value,
+        IDictionary<string, object?> parameters,
+        out string parameterName,
+        string parameterPrefix)
+    {
+        parameterName = string.Empty;
+        if (value is null || value is string)
+        {
+            return false;
+        }
+
+        if (value is not (byte[] or GeneratedStorageObject or System.Collections.IDictionary) &&
+            value is not System.Collections.IEnumerable)
+            return false;
+
+        // Generated storage contains owned values. Bind the native shape rather
+        // than passing it through JSON so CBOR byte strings remain byte strings.
+        parameterName = CreateParameterName(parameterPrefix, "value", parameters.Count);
+        parameters[parameterName] = NormalizeGeneratedStorageValue(value, nestedJsonShape: false);
+        return true;
+    }
+
+    private object? NormalizeGeneratedStorageValue(object? value, bool nestedJsonShape)
+    {
+        switch (value)
+        {
+            case null:
+                return null;
+            case byte[] bytes:
+                return bytes.ToArray();
+            case GeneratedStorageObject storage:
+            {
+                var map = new Dictionary<string, object?>(storage.Properties.Count, StringComparer.Ordinal);
+                foreach (var property in storage.Properties)
+                {
+                    var fieldName = GetGeneratedNestedStorageFieldName(property.ClrPropertyName);
+                    map[fieldName] = NormalizeGeneratedStorageValue(property.Value, nestedJsonShape: true);
+                }
+
+                return map;
+            }
+            case System.Collections.IDictionary dictionary:
+            {
+                var map = new Dictionary<string, object?>(StringComparer.Ordinal);
+                foreach (System.Collections.DictionaryEntry entry in dictionary)
+                {
+                    if (entry.Key is not null)
+                        map[Convert.ToString(entry.Key, CultureInfo.InvariantCulture) ?? string.Empty] =
+                            NormalizeGeneratedStorageValue(entry.Value, nestedJsonShape);
+                }
+
+                return map;
+            }
+            case System.Collections.IEnumerable values when value is not string:
+            {
+                var items = new List<object?>();
+                foreach (var item in values)
+                    items.Add(NormalizeGeneratedStorageValue(item, nestedJsonShape));
+
+                return items;
+            }
+            case DateTimeOffset timestamp:
+                return nestedJsonShape ? FormatNestedJsonTimestamp(timestamp) : timestamp;
+            case DateTime timestamp:
+                return nestedJsonShape ? FormatNestedJsonTimestamp(timestamp) : timestamp;
+            case Enum enumValue:
+                return nestedJsonShape
+                    ? Convert.ToInt64(enumValue, CultureInfo.InvariantCulture)
+                    : Options.EnumStorage == EnumStorage.AsString
+                        ? enumValue.ToString()
+                        : Convert.ToInt64(enumValue, CultureInfo.InvariantCulture);
+            case Guid guid:
+                return nestedJsonShape ? guid.ToString("D") : guid;
+            case char character:
+                return character.ToString();
+            default:
+                return value;
+        }
+    }
+
+    private static string FormatNestedJsonTimestamp(DateTimeOffset value) =>
+        JsonSerializer.SerializeToElement(value).GetString()!;
+
+    private static string FormatNestedJsonTimestamp(DateTime value) =>
+        JsonSerializer.SerializeToElement(value).GetString()!;
+
+    private string GetGeneratedNestedStorageFieldName(string clrPropertyName)
+    {
+        var namingPolicy = Options.SerializerOptions is null
+            ? DefaultLiteralSerializerOptions.PropertyNamingPolicy
+            : Options.SerializerOptions.PropertyNamingPolicy;
+        return namingPolicy?.ConvertName(clrPropertyName) ?? clrPropertyName;
+    }
+
+    private bool UsesGeneratedStorageCompatibleSerializer()
+    {
+        var serializer = Options.SerializerOptions;
+        return serializer is null ||
+               (serializer.Converters.Count == 0 &&
+                serializer.TypeInfoResolver is null &&
+                serializer.ReferenceHandler is null &&
+                serializer.DefaultIgnoreCondition == System.Text.Json.Serialization.JsonIgnoreCondition.Never &&
+#pragma warning disable SYSLIB0020
+                !serializer.IgnoreNullValues &&
+#pragma warning restore SYSLIB0020
+                serializer.NumberHandling == System.Text.Json.Serialization.JsonNumberHandling.Strict &&
+                !serializer.IncludeFields &&
+                !serializer.IgnoreReadOnlyFields &&
+                !serializer.IgnoreReadOnlyProperties &&
+                serializer.DictionaryKeyPolicy is null &&
+                serializer.MaxDepth == 0);
+    }
+
+    /// <summary>
+    /// Binds deeply nested document values instead of expanding them into the SurrealQL syntax
+    /// tree. SurrealDB applies a parser recursion limit to inline object literals even though the
+    /// corresponding stored value is valid document data.
+    /// </summary>
+    private bool TryCreateDeepValueParameter(
+        object? value,
+        IDictionary<string, object?> parameters,
+        out string parameterName,
+        string parameterPrefix = "")
+    {
+        parameterName = string.Empty;
+        if (value is null || IsSimpleLiteralValue(value))
+            return false;
+
+        JsonElement serialized;
+        try
+        {
+            serialized = JsonSerializer.SerializeToElement(
+                value,
+                CreateLiteralSerializerOptions());
+        }
+        catch (NotSupportedException)
+        {
+            return false;
+        }
+
+        if (GetMaximumJsonDepth(serialized) <= MaximumInlineLiteralDepth)
+            return false;
+
+        parameterName = CreateParameterName(parameterPrefix, "value", parameters.Count);
+        parameters[parameterName] = serialized;
+        return true;
+    }
+
+    /// <summary>
+    /// Binds a value containing byte arrays as an owned native parameter shape.
+    /// Values without native binary leaves retain their established literal path.
+    /// </summary>
+    internal bool TryCreateNativeValueParameter(
+        object? value,
+        IDictionary<string, object?> parameters,
+        out string parameterReference,
+        string parameterPrefix = "")
+    {
+        parameterReference = string.Empty;
+        if (value is null || IsSimpleLiteralValue(value))
+            return false;
+
+        if (!NativeBinaryParameterShape.TryCreate(
+                value,
+                CreateNativeBinarySerializerOptions(),
+                out var nativeValue))
+        {
+            return false;
+        }
+
+        var parameterName = CreateParameterName(parameterPrefix, "value", parameters.Count);
+        parameters.Add(parameterName, nativeValue);
+        parameterReference = "$" + parameterName;
+        return true;
+    }
+
+    private static string CreateParameterName(string prefix, string category, int ordinal)
+        => $"{prefix}__sable_{category}_{ordinal}";
+
+    private JsonSerializerOptions CreateNativeBinarySerializerOptions()
+        => Options.SerializerOptions is null
+            ? new JsonSerializerOptions(DefaultLiteralSerializerOptions)
+            : new JsonSerializerOptions(Options.SerializerOptions);
+
+    private JsonSerializerOptions CreateLiteralSerializerOptions()
+    {
+        var serializerOptions = Options.SerializerOptions is null
+            ? new JsonSerializerOptions(DefaultLiteralSerializerOptions)
+            : new JsonSerializerOptions(Options.SerializerOptions);
+
+        if (Options.EnumStorage == EnumStorage.AsString
+            && !serializerOptions.Converters.Any(converter =>
+                converter is System.Text.Json.Serialization.JsonStringEnumConverter))
+        {
+            serializerOptions.Converters.Add(
+                new System.Text.Json.Serialization.JsonStringEnumConverter());
+        }
+
+        return serializerOptions;
+    }
+
+    private static bool IsSimpleLiteralValue(object value) => value is
+        string or char or bool or GeometryPoint or GeometryPolygon or DateTime or DateTimeOffset
+        or Guid or Enum or byte or sbyte or short or ushort or int or uint or long or ulong
+        or float or double or decimal;
+
+    private static int GetMaximumJsonDepth(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            var maximumChildDepth = 0;
+            foreach (var property in element.EnumerateObject())
+                maximumChildDepth = Math.Max(maximumChildDepth, GetMaximumJsonDepth(property.Value));
+
+            return maximumChildDepth + 1;
+        }
+
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            var maximumChildDepth = 0;
+            foreach (var item in element.EnumerateArray())
+                maximumChildDepth = Math.Max(maximumChildDepth, GetMaximumJsonDepth(item));
+
+            return maximumChildDepth + 1;
+        }
+
+        return 1;
     }
 
     private string ToSurrealQlLiteral(object? value)
@@ -1761,12 +2572,14 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             bool b => b ? "true" : "false",
             GeometryPoint point => point.ToSurrealQL(),
             GeometryPolygon polygon => polygon.ToSurrealQL(),
-            DateTime dt => $"d'{dt.ToUniversalTime():yyyy-MM-ddTHH:mm:ssZ}'",
-            DateTimeOffset dto => $"d'{dto.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}'",
+            DateTime dt => $"d'{dt.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture)}'",
+            DateTimeOffset dto => $"d'{dto.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture)}'",
             Guid guid => $"u'{guid:D}'",
             Enum e => Options.EnumStorage == EnumStorage.AsString
                 ? $"'{e}'"
                 : Convert.ToInt64(e, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture),
+            byte[] => throw new InvalidOperationException(
+                "Native byte arrays must be bound as Sable parameters, not formatted as SurrealQL literals."),
             _ when TryFormatExplicitRecordLinkLiteral(value, out var recordLink) => recordLink,
             System.Collections.IDictionary dictionary => ToSurrealQlDictionaryLiteral(dictionary),
             System.Collections.IEnumerable enumerable when value is not string => ToSurrealQlArrayLiteral(enumerable),
@@ -1842,7 +2655,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         var fields = dictionary.Keys
             .Cast<object?>()
             .Where(key => key is not null)
-            .Select(key => $"{key}: {ToSurrealQlLiteral(dictionary[key!])}");
+            .Select(key => $"{(key is string stringKey ? EscapeSurrealQlKey(stringKey) : key)}: {ToSurrealQlLiteral(dictionary[key!])}");
 
         return "{ " + string.Join(", ", fields) + " }";
     }
@@ -1870,59 +2683,30 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         IReadOnlyDictionary<string, object?>? parameters,
         CancellationToken ct)
     {
-        var containsEncryptedEnvelope = surql.Contains(
-            "wrapped_key_ciphertext:",
-            StringComparison.Ordinal)
-            || parameters?.Keys.Any(key =>
-                key.StartsWith("__sable_protected_", StringComparison.Ordinal)) == true;
         if (ResolvedLogger.IsEnabled(LogLevel.Debug))
         {
+            var encrypted = surql.Contains("wrapped_key_ciphertext:", StringComparison.Ordinal)
+                || parameters?.Keys.Any(key => key.StartsWith("__sable_protected_", StringComparison.Ordinal)) == true;
             ResolvedLogger.LogDebug(
-                "SaveChangesAsync write SurrealQL: {SurrealQL}{Parameters}",
-                containsEncryptedEnvelope ? "<encrypted write redacted>" : surql,
-                FormatWriteParameters(parameters));
+                "SaveChangesAsync write: ParameterCount={ParameterCount}; Protection={Protection}",
+                parameters?.Count ?? 0,
+                encrypted ? "<encrypted write redacted>" : "<write values redacted>");
         }
 
-        var response = await session.RawQuery(surql, parameters, ct).ConfigureAwait(false);
+        var response = await EmbeddedTransactionRawQuery
+            .ExecuteAsync(session, surql, parameters, ct)
+            .ConfigureAwait(false);
 
         if (ResolvedLogger.IsEnabled(LogLevel.Debug))
         {
             ResolvedLogger.LogDebug(
-                "SaveChangesAsync write response: HasErrors={HasErrors}; Count={Count}; FirstOk={FirstOk}; Errors={Errors}",
+                "SaveChangesAsync write response: HasErrors={HasErrors}; Count={Count}; FirstOk={FirstOk}",
                 response.HasErrors,
                 response.Count,
-                response.FirstOk is not null,
-                containsEncryptedEnvelope && response.HasErrors
-                    ? "<encrypted write error redacted>"
-                    : FormatRawQueryErrors(response));
+                response.FirstOk is not null);
         }
 
         return response;
-    }
-
-    private static string FormatWriteParameters(IReadOnlyDictionary<string, object?>? parameters)
-    {
-        if (parameters is null || parameters.Count == 0)
-            return string.Empty;
-
-        var entries = parameters.Select(parameter =>
-        {
-            var value = parameter.Value;
-            return value is null
-                ? $"{parameter.Key}=null"
-                : $"{parameter.Key}=<{value.GetType().Name}>";
-        });
-
-        return "; Parameters: [" + string.Join(", ", entries) + "]";
-    }
-
-    private static string FormatRawQueryErrors(SurrealDbResponse response)
-    {
-        if (!response.HasErrors)
-            return "";
-
-        return string.Join("; ", response.Errors.Select(error =>
-            error is SurrealDbErrorResult err ? err.Details : error.ToString()));
     }
 
     private static void ThrowIfRawQueryFailed(
@@ -1932,10 +2716,35 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         if (!response.HasErrors)
             return;
 
-        var details = redactDetails
+        // Server error details can echo ordinary document values as well as encrypted
+        // envelopes. Do not copy those details into exceptions that callers may log.
+        throw new InvalidOperationException(redactDetails
             ? "SurrealDB rejected an encrypted write; details were redacted."
-            : FormatRawQueryErrors(response);
-        throw new InvalidOperationException(details);
+            : "SurrealDB rejected a write; details were redacted.");
+    }
+
+    /// <summary>
+    /// A permission-filtered CREATE/UPSERT may be OK with no returned row.
+    /// Required single-document writes must prove that a record was returned
+    /// before the unit of work can commit its other operations. Runtime accounts
+    /// therefore need permission to return the written record as well as write it.
+    /// </summary>
+    private static void RequireSingleRecordWriteResult(SurrealDbResponse response)
+    {
+        if (response.Count == 1
+            && CborResultReader.ReadPocoResultStrict(response, 0, out var records)
+                == CborResultReader.StrictPocoResultStatus.Rows
+            && records.Count == 1
+            && records[0].TryGetValue("id", out var id)
+            && id is string recordId
+            && !string.IsNullOrWhiteSpace(recordId))
+        {
+            return;
+        }
+
+        // Do not include SQL, identifiers, field values or server response bodies.
+        throw new InvalidOperationException(
+            "SurrealDB did not return the required written record; details were redacted.");
     }
 
     /// <summary>
@@ -1960,26 +2769,17 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                 encryptedLiteral.Parameters,
                 ct).ConfigureAwait(false);
             ThrowIfRawQueryFailed(encryptedResponse, redactDetails: true);
+            RequireSingleRecordWriteResult(encryptedResponse);
             return;
         }
-        if (TryBuildRelationshipRecordLiteral(record, out var literal)
-            || TryBuildSurrealQlObjectLiteral(record, out literal))
-        {
-            var response = await ExecuteRawWriteAsync(
-                session,
-                $"UPSERT {FormatRecordIdLiteral(rid)} CONTENT {literal}",
-                null,
-                ct).ConfigureAwait(false);
-            ThrowIfRawQueryFailed(response);
-            return;
-        }
-
-        // Use the Upsert method via ISurrealDbSharedMethods interface.
-        // We call the generic method with the record's runtime type.
-        var entityType = record.GetType();
-        var generic = UpsertMethod!.MakeGenericMethod(entityType, entityType);
-        var task = (Task)generic.Invoke(session, [rid, record, ct])!;
-        await task.ConfigureAwait(false);
+        var literal = await BuildSurrealQlObjectLiteralAsync(record, ct).ConfigureAwait(false);
+        var response = await ExecuteRawWriteAsync(
+            session,
+            $"UPSERT {FormatRecordIdLiteral(rid)} CONTENT {literal.Literal}",
+            literal.Parameters,
+            ct).ConfigureAwait(false);
+        ThrowIfRawQueryFailed(response);
+        RequireSingleRecordWriteResult(response);
     }
 
     private sealed record ProtectedSurrealQlLiteral(
@@ -2022,7 +2822,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         return true;
     }
 
-    private static string ToRelationshipLiteral(object? value, RelationshipMapping relationship)
+    private string ToRelationshipLiteral(object? value, RelationshipMapping relationship)
     {
         if (value is null)
             return "NONE";
@@ -2033,7 +2833,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         return ToSingleRelationshipLiteral(value, relationship);
     }
 
-    private static string ToSingleRelationshipLiteral(object? value, RelationshipMapping relationship)
+    private string ToSingleRelationshipLiteral(object? value, RelationshipMapping relationship)
     {
         if (value is null)
             return "NONE";
@@ -2043,6 +2843,9 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
 
         if (value is RecordId recordId)
             return FormatRecordIdLiteral(recordId);
+
+        if (DocumentIdentityResolver.TryResolve(value, relationship.TargetTableName, Options.Schema, out var identity))
+            return identity.Literal;
 
         return ToRecordIdLiteral(relationship.TargetTableName, value);
     }
@@ -2171,7 +2974,10 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             return;
 
         var schemaName = ResolveGraphSchemaName(_transactionRelations);
-        var targetSession = await GetWriteSessionForSchemaAsync(schemaName, ct).ConfigureAwait(false);
+        ValidateExplicitTransactionDatabaseTarget(schemaName);
+
+        var targetSession = _explicitTransaction
+            ?? await GetWriteSessionForSchemaAsync(schemaName, ct).ConfigureAwait(false);
 
         await ExecuteGraphOperationsAsync(
             targetSession,
@@ -2190,18 +2996,115 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         string? schemaName,
         CancellationToken ct)
     {
-        if (_explicitTransaction is null || UsesEmbeddedTransport)
+        if (_explicitTransaction is null)
             return await GetSessionForSchemaAsync(schemaName, ct).ConfigureAwait(false);
 
-        if (schemaName is not null
-            && !string.Equals(schemaName, Options.Database, StringComparison.Ordinal))
-        {
-            throw new InvalidOperationException(
-                $"An explicit transaction is scoped to database '{Options.Database ?? "test"}', " +
-                $"but this operation targets mapped database '{schemaName}'.");
-        }
+        ValidateExplicitTransactionDatabaseTarget(schemaName);
 
         return _explicitTransaction;
+    }
+
+    /// <summary>
+    /// Executes a managed immediate mutation while preserving the same explicit-transaction
+    /// fence invariant as queued document writes. The target table is known by Sable, so a
+    /// precise write footprint can be retained without treating the operation as opaque.
+    /// </summary>
+    internal async Task<SurrealDbResponse> ExecuteImmediateMutationAsync(
+        Type entityType,
+        Func<ISurrealDbSession, CancellationToken, Task<SurrealDbResponse>> execute,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(entityType);
+        ArgumentNullException.ThrowIfNull(execute);
+
+        if (_explicitTransactionFailed)
+        {
+            throw new InvalidOperationException(
+                "The active transaction failed a version fence or mutation and cannot accept more changes. " +
+                "Roll it back before continuing.");
+        }
+
+        var (mappedDatabase, table) = MetadataDispatch.GetSchemaTarget(entityType, Options.Schema);
+
+        // Validate the explicit transaction scope before any fork/session initialization.
+        ValidateExplicitTransactionDatabaseTarget(mappedDatabase);
+        ValidateImmediateMutationAgainstFences(NormalizeDatabase(mappedDatabase), table);
+        ct.ThrowIfCancellationRequested();
+
+        // A transport failure or cancellation can occur after the database has applied a
+        // statement. Record the exact footprint before awaiting it, and fail closed if that
+        // outcome cannot be observed. ClearChanges deliberately does not clear this history.
+        if (_explicitTransaction is not null)
+            _explicitWrittenTables.Add((NormalizeDatabase(mappedDatabase), table));
+
+        var dispatchStarted = false;
+        var responseReceived = false;
+        try
+        {
+            var targetSession = await GetWriteSessionForSchemaAsync(mappedDatabase, ct).ConfigureAwait(false);
+            dispatchStarted = true;
+            var response = await execute(targetSession, ct).ConfigureAwait(false);
+            responseReceived = true;
+            response.EnsureAllOks();
+            return response;
+        }
+        catch (Exception exception)
+        {
+            if (_explicitTransaction is not null && dispatchStarted)
+                _explicitTransactionFailed = true;
+
+            // A response establishes a known database result: preserve its original
+            // checked failure. Before dispatch, the operation is also known not to have
+            // reached the database. Only post-dispatch transport/cancellation uncertainty
+            // is surfaced as an outcome-unknown fault for an auto-commit mutation.
+            if (_explicitTransaction is null
+                && dispatchStarted
+                && !responseReceived
+                && IsImmediateMutationOutcomeUncertain(exception))
+            {
+                throw new ImmediateMutationOutcomeUnknownException(exception, ct);
+            }
+
+            throw;
+        }
+    }
+
+    private static bool IsImmediateMutationOutcomeUncertain(Exception exception)
+        => exception is OperationCanceledException
+            or TimeoutException
+            or System.IO.IOException
+            or System.Net.Http.HttpRequestException
+            or System.Net.WebSockets.WebSocketException;
+
+    private void ValidateExplicitTransactionDatabaseTarget(string? schemaName)
+    {
+        if (_explicitTransaction is null)
+            return;
+
+        var transactionDatabase = Options.Database ?? "test";
+        var targetDatabase = schemaName ?? transactionDatabase;
+        if (string.Equals(targetDatabase, transactionDatabase, StringComparison.Ordinal))
+            return;
+
+        throw new InvalidOperationException(
+            $"An explicit transaction is scoped to database '{transactionDatabase}', " +
+            $"but this operation targets mapped database '{targetDatabase}'.");
+    }
+
+    private void ValidateImmediateMutationAgainstFences(string database, string table)
+    {
+        var fences = ActiveVersionFences;
+        if (fences.Count == 0)
+            return;
+
+        ValidateVersionFenceSessionScope(fences);
+        if (fences.Any(fence =>
+                string.Equals(NormalizeDatabase(fence.Database), database, StringComparison.Ordinal)
+                && string.Equals(fence.RecordId.Table, table, StringComparison.Ordinal)))
+        {
+            throw new InvalidOperationException(
+                "A managed immediate mutation targets the same table as an active document version fence.");
+        }
     }
 
     private string? ResolveGraphSchemaName(IReadOnlyCollection<QueuedRelation> relations)
@@ -2479,9 +3382,16 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             var type = doc.GetType();
             var action = _insertCache.GetOrAdd(type, t =>
             {
-                var method = typeof(DocumentSession).GetMethod(nameof(Insert), 1, [t])!;
+                var method = typeof(DocumentSession).GetMethods(
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+                    .Single(method => method.Name == nameof(QueueStoreOperation)
+                        && method.IsGenericMethodDefinition
+                        && method.GetGenericArguments().Length == 1
+                        && method.GetParameters().Length == 2
+                        && method.GetParameters()[0].ParameterType == method.GetGenericArguments()[0]
+                        && method.GetParameters()[1].ParameterType == typeof(OperationType));
                 var generic = method.MakeGenericMethod(t);
-                return (session, obj) => generic.Invoke(session, [obj]);
+                return (session, obj) => generic.Invoke(session, [obj, OperationType.Insert]);
             });
             action(this, doc);
         }
@@ -2510,6 +3420,19 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         _queuedStorageOperations.Add(operation);
     }
 
+    /// <inheritdoc />
+    public void QueueRecordMutation(ValidatedRecordMutation mutation)
+    {
+        ArgumentNullException.ThrowIfNull(mutation);
+        if (_recordMutationQueueClosed)
+            throw new InvalidOperationException("Validated record mutations cannot be queued after the commit phase has closed.");
+        if (_explicitTransactionFailed)
+            throw new InvalidOperationException("The active transaction failed and must be rolled back before accepting mutations.");
+
+        ValidateRecordMutationAgainstFences(mutation, ActiveVersionFences);
+        _queuedRecordMutations.Add(mutation);
+    }
+
     /// <summary>
     /// Tracks expected versions for entities registered via <see cref="UpdateExpectedVersion{T}"/>.
     /// Key is the entity instance (reference equality), value is the expected version.
@@ -2526,10 +3449,480 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     private readonly HashSet<object> _tryUpdateRevisions = new();
 
     /// <inheritdoc />
+    public IDocumentVersionFence FenceExpectedVersion<T>(RecordId id, long expectedVersion)
+        where T : class
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        return FenceExpectedVersionCore<T>(id, expectedVersion);
+    }
+
+    /// <inheritdoc />
+    public IDocumentVersionFence FenceExpectedVersion<T>(string id, long expectedVersion)
+        where T : class
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        return FenceExpectedVersionCore<T>(id, expectedVersion);
+    }
+
+    /// <inheritdoc />
+    public IDocumentVersionFence FenceExpectedVersion<T>(long id, long expectedVersion)
+        where T : class
+        => FenceExpectedVersionCore<T>(id, expectedVersion);
+
+    private IDocumentVersionFence FenceExpectedVersionCore<T>(object id, long expectedVersion)
+        where T : class
+    {
+        if (_isSavingChanges)
+        {
+            throw new InvalidOperationException(
+                "Document version fences cannot be queued while SaveChangesAsync is running.");
+        }
+        if (_explicitTransactionFailed)
+        {
+            throw new InvalidOperationException(
+                "The active transaction failed a version fence or save operation and cannot accept more changes. " +
+                "Roll it back before continuing.");
+        }
+        if (expectedVersion < 0 || expectedVersion == long.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(expectedVersion),
+                expectedVersion,
+                "The expected version must be non-negative and leave room for one increment.");
+        }
+
+        var documentType = typeof(T);
+        var versionPropertyName = MetadataDispatch.GetVersionFieldName(documentType)
+            ?? throw new InvalidOperationException(
+                $"Document type '{documentType.FullName}' does not define a version field.");
+        ValidateVersionFenceProperty(documentType, versionPropertyName);
+
+        var (database, table) = MetadataDispatch.GetSchemaTarget(documentType, Options.Schema);
+        var normalizedId = id is RecordId
+            ? id
+            : DocumentIdentityResolver.NormalizeForDocumentType(documentType, id, Options.Schema);
+        if (!DocumentIdentityResolver.TryCreate(normalizedId, table, out var identity))
+        {
+            throw new ArgumentException(
+                $"The identity for document type '{documentType.FullName}' could not be resolved.",
+                nameof(id));
+        }
+        if (!string.Equals(identity.RecordId.Table, table, StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                $"Record table '{identity.RecordId.Table}' does not match mapped table '{table}' " +
+                $"for document type '{documentType.FullName}'.",
+                nameof(id));
+        }
+
+        var tenantField = TryGetTenantMutationField(documentType, Options, TenantId, out var resolvedTenantField)
+            ? resolvedTenantField
+            : null;
+        var tenantId = tenantField is null ? null : TenantId;
+        var existing = _queuedVersionFences
+            .Concat(_pendingExplicitVersionFences)
+            .FirstOrDefault(fence => fence.Targets(identity.RecordId, database));
+        if (existing is not null)
+        {
+            if (existing.DocumentType != documentType)
+            {
+                throw new InvalidOperationException(
+                    $"Physical record '{DocumentIdentityResolver.FormatRecordIdLiteral(identity.RecordId)}' " +
+                    $"is already fenced through document type '{existing.DocumentType.FullName}' and cannot " +
+                    $"also be fenced through '{documentType.FullName}'.");
+            }
+            if (!string.Equals(existing.TenantId, tenantId, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"A version fence for '{DocumentIdentityResolver.FormatRecordIdLiteral(identity.RecordId)}' " +
+                    "is already queued under a different tenant scope.");
+            }
+            if (existing.ExpectedVersion != expectedVersion)
+            {
+                throw new InvalidOperationException(
+                    $"Conflicting expected versions were supplied for " +
+                    $"'{DocumentIdentityResolver.FormatRecordIdLiteral(identity.RecordId)}': " +
+                    $"{existing.ExpectedVersion} and {expectedVersion}.");
+            }
+
+            return existing;
+        }
+
+        var fence = new DocumentVersionFence(
+            documentType,
+            identity.RecordId,
+            expectedVersion,
+            database,
+            identity.Key,
+            MetadataDispatch.GetFieldName(documentType, versionPropertyName, Options.Schema),
+            tenantField,
+            tenantId);
+        AttachTrackedDocument(fence);
+        ValidateVersionFenceOperationOverlap([fence]);
+        _queuedVersionFences.Add(fence);
+        return fence;
+    }
+
+    private static void ValidateVersionFenceProperty(Type documentType, string versionPropertyName)
+    {
+        var property = documentType.GetProperty(
+            versionPropertyName,
+            BindingFlags.Public | BindingFlags.Instance);
+        if (property is null)
+        {
+            throw new InvalidOperationException(
+                $"Version field '{versionPropertyName}' was not found on document type '{documentType.FullName}'.");
+        }
+
+        var propertyType = Nullable.GetUnderlyingType(property.PropertyType) ?? property.PropertyType;
+        if (propertyType != typeof(byte)
+            && propertyType != typeof(sbyte)
+            && propertyType != typeof(short)
+            && propertyType != typeof(ushort)
+            && propertyType != typeof(int)
+            && propertyType != typeof(uint)
+            && propertyType != typeof(long)
+            && propertyType != typeof(ulong))
+        {
+            throw new InvalidOperationException(
+                $"Version field '{documentType.FullName}.{versionPropertyName}' must use an integer CLR type.");
+        }
+    }
+
+    private IReadOnlyList<DocumentVersionFence> ActiveVersionFences =>
+        _queuedVersionFences.Concat(_pendingExplicitVersionFences).ToArray();
+
+    private void ClearExplicitTransactionFootprints()
+    {
+        _explicitWrittenTables.Clear();
+        _explicitTransactionHasOpaqueOperation = false;
+    }
+
+    private void RecordExplicitWriteFootprints(IEnumerable<Operation> operations)
+    {
+        foreach (var operation in operations)
+        {
+            var (database, table) = MetadataDispatch.GetSchemaTarget(operation.EntityType, Options.Schema);
+            _explicitWrittenTables.Add((NormalizeDatabase(database), table));
+        }
+    }
+
+    private void RecordExplicitMutationFootprints(IEnumerable<ValidatedRecordMutation> mutations)
+    {
+        foreach (var mutation in mutations)
+            _explicitWrittenTables.Add((NormalizeDatabase(null), mutation.Target.Table));
+    }
+
+    private string NormalizeDatabase(string? database) => database ?? Options.Database ?? "test";
+
+    private void ValidateRecordMutationAgainstFences(
+        ValidatedRecordMutation mutation,
+        IReadOnlyCollection<DocumentVersionFence> fences)
+        => ValidateRecordMutationsAgainstFences([mutation], fences);
+
+    private static void ValidateRecordMutationsAgainstFences(
+        IReadOnlyCollection<ValidatedRecordMutation> mutations,
+        IReadOnlyCollection<DocumentVersionFence> fences)
+    {
+        foreach (var mutation in mutations)
+        {
+            foreach (var fence in fences)
+            {
+                if (string.Equals(mutation.Target.Table, fence.RecordId.Table, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException(
+                        "A validated record mutation targets the same table as an active document version fence.");
+                }
+            }
+        }
+    }
+
+    private async Task ExecuteRecordMutationsAsync(
+        IReadOnlyList<ValidatedRecordMutation> mutations,
+        ISurrealDbSession targetSession,
+        CancellationToken ct)
+    {
+        foreach (var mutation in mutations)
+        {
+            var parameters = new Dictionary<string, object?>
+            {
+                ["record"] = mutation.Target,
+                // Dahomey serializes concrete dictionaries. The public payload view
+                // remains immutable; this is a short-lived transport copy only.
+                ["content"] = new Dictionary<string, object?>(mutation.Content, StringComparer.Ordinal)
+            };
+            var sql = mutation.Kind == ValidatedRecordMutationKind.Create
+                ? "CREATE $record CONTENT $content;"
+                : "LET $updated = UPDATE $record MERGE $content RETURN AFTER; IF array::len($updated) = 0 { THROW 'Required record did not exist'; };";
+            RequestCount++;
+            LogSurrealQuery(sql, parameters);
+            var response = await EmbeddedTransactionRawQuery.ExecuteAsync(targetSession, sql, parameters, ct).ConfigureAwait(false);
+            response.EnsureAllOks();
+            if (mutation.Kind == ValidatedRecordMutationKind.Create)
+                RequireSingleRecordWriteResult(response);
+        }
+    }
+
+    private void ValidateVersionFenceOperationOverlap(
+        IReadOnlyCollection<DocumentVersionFence> fences)
+    {
+        if (fences.Count == 0)
+            return;
+
+        if (_explicitTransactionHasOpaqueOperation)
+            throw new InvalidOperationException(
+                "A document version fence cannot be combined with an earlier opaque operation in the active transaction.");
+
+        ValidateRecordMutationsAgainstFences(_queuedRecordMutations, fences);
+        foreach (var fence in fences)
+        {
+            if (_explicitWrittenTables.Contains((NormalizeDatabase(fence.Database), fence.RecordId.Table)))
+                throw new InvalidOperationException(
+                    "A document version fence cannot be combined with an earlier write to the same table in the active transaction.");
+        }
+
+        if (_queuedPatches.Count > 0
+            || _queuedStorageOperations.Count > 0
+            || QueuedSqlCommands.Count > 0
+            || _queuedRelations.Count > 0
+            || _queuedUnrelations.Count > 0)
+        {
+            throw new InvalidOperationException(
+                "Document version fences cannot be combined with queued patches, raw SQL commands, " +
+                "or opaque storage operations because record overlap cannot be proven safe.");
+        }
+        if ((_appendedEvents.Count > 0 || _fetchForWritingResults.Count > 0)
+            && Options.Projections.Any(projection => projection.Lifecycle == ProjectionLifecycle.Inline))
+        {
+            throw new InvalidOperationException(
+                "Document version fences cannot be combined with events that run inline projections " +
+                "because projected document overlap cannot be proven safe.");
+        }
+        if (_unitOfWork.Operations.Count == 0)
+            return;
+
+        foreach (var fence in fences)
+        {
+            foreach (var operation in _unitOfWork.Operations)
+            {
+                var (database, table) = MetadataDispatch.GetSchemaTarget(
+                    operation.EntityType,
+                    Options.Schema);
+                if (!string.Equals(database, fence.Database, StringComparison.Ordinal))
+                    continue;
+
+                if (string.Equals(table, fence.RecordId.Table, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException(
+                        $"Document table '{fence.RecordId.Table}' cannot be both version-fenced and queued " +
+                        "for a document write in the same unit of work.");
+                }
+            }
+        }
+    }
+
+    private void ValidateVersionFenceSessionScope(
+        IReadOnlyCollection<DocumentVersionFence> fences)
+    {
+        foreach (var fence in fences)
+        {
+            if (fence.TenantField is not null
+                && !string.Equals(fence.TenantId, TenantId, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"The session tenant changed after the version fence for " +
+                    $"'{DocumentIdentityResolver.FormatRecordIdLiteral(fence.RecordId)}' was queued.");
+            }
+        }
+    }
+
+    private async Task ApplyVersionFencesAsync(
+        IReadOnlyList<DocumentVersionFence> fences,
+        ISurrealDbSession targetSession,
+        CancellationToken ct)
+    {
+        foreach (var fence in fences)
+        {
+            AttachTrackedDocument(fence);
+            var parameters = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["__sable_fence_record"] = fence.RecordId,
+                ["__sable_fence_expected"] = fence.ExpectedVersion
+            };
+            var tenantClause = string.Empty;
+            if (fence.TenantField is not null)
+            {
+                parameters["__sable_fence_tenant"] = fence.TenantId;
+                tenantClause = $" AND {fence.TenantField} = $__sable_fence_tenant";
+            }
+
+            var surql =
+                $"UPDATE $__sable_fence_record SET {fence.VersionField} += 1 " +
+                $"WHERE {fence.VersionField} = $__sable_fence_expected{tenantClause} " +
+                $"RETURN VALUE {fence.VersionField};";
+            var response = await ExecuteRawWriteAsync(
+                    targetSession,
+                    surql,
+                    parameters,
+                    ct)
+                .ConfigureAwait(false);
+            response.EnsureAllOks();
+
+            var versions = response.GetValue<List<long>>(0) ?? [];
+            if (versions.Count == 0)
+            {
+                var actualVersion = await ReadVersionFenceCurrentVersionAsync(
+                        fence,
+                        targetSession,
+                        ct)
+                    .ConfigureAwait(false);
+                throw new ConcurrencyException(
+                    fence.DocumentType,
+                    DocumentIdentityResolver.FormatRecordIdLiteral(fence.RecordId),
+                    fence.ExpectedVersion,
+                    actualVersion);
+            }
+            if (versions.Count != 1)
+            {
+                throw new InvalidOperationException(
+                    $"Version fence for '{DocumentIdentityResolver.FormatRecordIdLiteral(fence.RecordId)}' " +
+                    $"returned {versions.Count} rows; exactly one was required.");
+            }
+
+            var expectedIncrementedVersion = checked(fence.ExpectedVersion + 1);
+            if (versions[0] != expectedIncrementedVersion)
+            {
+                throw new InvalidOperationException(
+                    $"Version fence for '{DocumentIdentityResolver.FormatRecordIdLiteral(fence.RecordId)}' " +
+                    $"returned version {versions[0]}, expected {expectedIncrementedVersion}.");
+            }
+
+            fence.MarkApplied(versions[0]);
+        }
+    }
+
+    private async Task<long> ReadVersionFenceCurrentVersionAsync(
+        DocumentVersionFence fence,
+        ISurrealDbSession targetSession,
+        CancellationToken ct)
+    {
+        var parameters = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["__sable_fence_record"] = fence.RecordId
+        };
+        var tenantClause = string.Empty;
+        if (fence.TenantField is not null)
+        {
+            parameters["__sable_fence_tenant"] = fence.TenantId;
+            tenantClause = $" WHERE {fence.TenantField} = $__sable_fence_tenant";
+        }
+
+        var response = await ExecuteRawWriteAsync(
+                targetSession,
+                $"SELECT VALUE {fence.VersionField} FROM $__sable_fence_record{tenantClause};",
+                parameters,
+                ct)
+            .ConfigureAwait(false);
+        response.EnsureAllOks();
+        var versions = response.GetValue<List<long>>(0) ?? [];
+        if (versions.Count > 1)
+        {
+            throw new InvalidOperationException(
+                $"Version lookup for '{DocumentIdentityResolver.FormatRecordIdLiteral(fence.RecordId)}' " +
+                $"returned {versions.Count} rows; at most one was expected.");
+        }
+        return versions.Count == 1 ? versions[0] : -1;
+    }
+
+    private void MarkVersionFencesCommitted(
+        IEnumerable<DocumentVersionFence> fences)
+    {
+        foreach (var fence in fences)
+        {
+            fence.MarkCommitted();
+            SynchronizeTrackedDocumentVersion(fence);
+        }
+    }
+
+    private void AttachTrackedDocument(DocumentVersionFence fence)
+    {
+        if (fence.TrackedDocument is not null)
+            return;
+        if (!IdentityMap.TryGetValue(fence.DocumentType, out var typeMap))
+            return;
+        if (typeMap.TryGetValue(fence.IdentityKey, out var document))
+            fence.AttachTrackedDocument(document);
+    }
+
+    private void SynchronizeTrackedDocumentVersion(DocumentVersionFence fence)
+    {
+        var document = fence.TrackedDocument;
+        var committedVersion = fence.CommittedVersion;
+        if (document is null || committedVersion is null)
+            return;
+
+        try
+        {
+            if (MetadataRegistry.TryGet(fence.DocumentType) is ITypeMetadata metadata
+                && metadata.SetVersionAccessor is not null)
+            {
+                metadata.SetVersionAccessor(document, committedVersion.Value);
+            }
+            else
+            {
+                var versionPropertyName = MetadataDispatch.GetVersionFieldName(fence.DocumentType)
+                    ?? throw new InvalidOperationException(
+                        $"Document type '{fence.DocumentType.FullName}' no longer defines a version field.");
+                var property = fence.DocumentType.GetProperty(
+                    versionPropertyName,
+                    BindingFlags.Public | BindingFlags.Instance)
+                    ?? throw new InvalidOperationException(
+                        $"Version field '{fence.DocumentType.FullName}.{versionPropertyName}' was not found.");
+                var targetType = Nullable.GetUnderlyingType(property.PropertyType) ?? property.PropertyType;
+                var convertedVersion = Convert.ChangeType(
+                    committedVersion.Value,
+                    targetType,
+                    CultureInfo.InvariantCulture);
+                property.SetValue(document, convertedVersion);
+            }
+
+            TrackOriginalVersion(document);
+        }
+        catch (Exception exception)
+        {
+            // The storage commit has already succeeded. Never report the transaction as
+            // failed solely because a user-defined setter rejected local synchronization;
+            // evict the stale instance so subsequent loads cannot return it.
+            RemoveOriginalVersion(document);
+            if (IdentityMap.TryGetValue(fence.DocumentType, out var typeMap))
+                typeMap.TryRemove(fence.IdentityKey, out _);
+            ResolvedLogger.LogWarning(
+                "Committed version fence for {DocumentType}, but the tracked instance " +
+                "could not be synchronized and was evicted ({ExceptionType})",
+                fence.DocumentType.FullName,
+                exception.GetType().Name);
+        }
+    }
+
+    private static void MarkVersionFencesFailed(
+        IEnumerable<DocumentVersionFence> fences)
+    {
+        foreach (var fence in fences)
+            fence.MarkFailed();
+    }
+
+    private static void MarkVersionFencesRolledBack(
+        IEnumerable<DocumentVersionFence> fences)
+    {
+        foreach (var fence in fences)
+            fence.MarkRolledBack();
+    }
+
+    /// <inheritdoc />
     public void UpdateExpectedVersion<T>(T entity, long expectedVersion) where T : class
     {
         ArgumentNullException.ThrowIfNull(entity);
-        Store(entity);
+        QueueStoreOperation(entity, OperationType.Modified);
         _expectedVersions[entity] = expectedVersion;
     }
 
@@ -2537,7 +3930,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     public void UpdateRevision<T>(T entity, int revision) where T : class
     {
         ArgumentNullException.ThrowIfNull(entity);
-        Store(entity);
+        QueueStoreOperation(entity, OperationType.Modified);
         _expectedRevisions[entity] = revision;
     }
 
@@ -2545,7 +3938,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     public void TryUpdateRevision<T>(T entity, int revision) where T : class
     {
         ArgumentNullException.ThrowIfNull(entity);
-        Store(entity);
+        QueueStoreOperation(entity, OperationType.Modified);
         _expectedRevisions[entity] = revision;
         _tryUpdateRevisions.Add(entity);
     }
@@ -2598,13 +3991,16 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     public async Task<long> HardDeleteWhere<T>(System.Linq.Expressions.Expression<Func<T, bool>> predicate, CancellationToken ct = default) where T : class
     {
         EncryptedQueryGuard.Validate(predicate, Options.Schema);
-        var (mappedDatabase, table) = MetadataDispatch.GetSchemaTarget(typeof(T), Options.Schema);
+        var (_, table) = MetadataDispatch.GetSchemaTarget(typeof(T), Options.Schema);
         var (whereClause, parameters) = BuildMutationWhereClause(predicate);
         var sql = $"DELETE FROM {table} WHERE {whereClause};";
         RequestCount++;
-        var targetSession = await GetSessionForSchemaAsync(mappedDatabase, ct).ConfigureAwait(false);
-        var response = await targetSession.RawQuery(sql, parameters, ct).ConfigureAwait(false);
-        response.EnsureAllOks();
+        var response = await ExecuteImmediateMutationAsync(
+                typeof(T),
+                (targetSession, cancellationToken) => EmbeddedTransactionRawQuery
+                    .ExecuteAsync(targetSession, sql, parameters, cancellationToken),
+                ct)
+            .ConfigureAwait(false);
         return response.Count;
     }
 
@@ -2612,16 +4008,19 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     public async Task<long> UndoDeleteWhere<T>(System.Linq.Expressions.Expression<Func<T, bool>> predicate, CancellationToken ct = default) where T : class
     {
         EncryptedQueryGuard.Validate(predicate, Options.Schema);
-        var (mappedDatabase, table) = MetadataDispatch.GetSchemaTarget(typeof(T), Options.Schema);
+        var (_, table) = MetadataDispatch.GetSchemaTarget(typeof(T), Options.Schema);
         var (whereClause, parameters) = BuildMutationWhereClause(predicate);
         var deletedField = MetadataDispatch.GetFieldName(
             typeof(T), nameof(ISoftDeleted.Deleted), Options.Schema);
         var sql = $"UPDATE {table} SET {deletedField} = false " +
             $"WHERE {deletedField} = true AND {whereClause};";
         RequestCount++;
-        var targetSession = await GetSessionForSchemaAsync(mappedDatabase, ct).ConfigureAwait(false);
-        var response = await targetSession.RawQuery(sql, parameters, ct).ConfigureAwait(false);
-        response.EnsureAllOks();
+        var response = await ExecuteImmediateMutationAsync(
+                typeof(T),
+                (targetSession, cancellationToken) => EmbeddedTransactionRawQuery
+                    .ExecuteAsync(targetSession, sql, parameters, cancellationToken),
+                ct)
+            .ConfigureAwait(false);
         return response.Count;
     }
 
@@ -2725,12 +4124,50 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     /// </summary>
     public override async ValueTask DisposeAsync()
     {
+        if (_pendingAutoEventTransaction is not null)
+            await DiscardPendingAutoEventChangesAsync().ConfigureAwait(false);
+
         if (_explicitTransaction is not null && _ownsTransaction)
         {
-            await _explicitTransaction.Cancel(DefaultCt).ConfigureAwait(false);
-            await _explicitTransaction.DisposeAsync().ConfigureAwait(false);
-            _explicitTransaction = null;
-            _ownsTransaction = false;
+            var transaction = _explicitTransaction;
+            var rolledBack = false;
+            try
+            {
+                await transaction.Cancel(CancellationToken.None).ConfigureAwait(false);
+                rolledBack = true;
+            }
+            finally
+            {
+                if (rolledBack)
+                {
+                    MarkVersionFencesRolledBack(_queuedVersionFences);
+                    MarkVersionFencesRolledBack(_pendingExplicitVersionFences);
+                }
+                else
+                {
+                    MarkVersionFencesFailed(_queuedVersionFences);
+                    MarkVersionFencesFailed(_pendingExplicitVersionFences);
+                }
+                try
+                {
+                    await transaction.DisposeAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    try
+                    {
+                        await ReleaseExplicitTransactionLeaseAsync().ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _explicitTransaction = null;
+                        _ownsTransaction = false;
+                        _explicitTransactionFailed = false;
+                        _queuedVersionFences.Clear();
+                        _pendingExplicitVersionFences.Clear();
+                    }
+                }
+            }
         }
 
         await base.DisposeAsync().ConfigureAwait(false);
@@ -2741,18 +4178,84 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     /// </summary>
     private sealed class TrackingEventStore : IEvents
     {
-        private readonly IEvents _inner;
         private readonly DocumentSession _owner;
 
-        public TrackingEventStore(IEvents inner, DocumentSession owner)
+        public TrackingEventStore(DocumentSession owner)
         {
-            _inner = inner;
             _owner = owner;
+        }
+
+        private IEvents ReadStore => new EventStore(_owner.OperationSession, _owner.Options);
+
+        private bool ShouldStageDirectMutation => _owner.Options.Projections.Count > 0;
+
+        private async Task<T> MutateAsync<T>(Func<IEvents, Task<T>> mutation, CancellationToken ct)
+        {
+            if (_owner._activeSaveSession is null
+                && _owner._explicitTransaction is null
+                && _owner._pendingAutoEventTransaction is null
+                && !ShouldStageDirectMutation)
+            {
+                var coordinated = await EmbeddedTransactionCoordinator
+                    .BeginAsync(_owner.Session, ct)
+                    .ConfigureAwait(false);
+                var transaction = coordinated.Transaction;
+                var lease = coordinated.Lease;
+                var commitAttempted = false;
+                try
+                {
+                    var store = new EventStore(transaction, _owner.Options);
+                    var result = await mutation(store).ConfigureAwait(false);
+                    commitAttempted = true;
+                    await transaction.Commit(ct).ConfigureAwait(false);
+                    return result;
+                }
+                catch
+                {
+                    if (!commitAttempted)
+                        await transaction.Cancel(CancellationToken.None).ConfigureAwait(false);
+                    throw;
+                }
+                finally
+                {
+                    try
+                    {
+                        await transaction.DisposeAsync().ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        if (lease is not null)
+                            await lease.DisposeAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+
+            try
+            {
+                var store = new EventStore(await _owner.GetEventMutationSessionAsync(ct).ConfigureAwait(false), _owner.Options);
+                return await mutation(store).ConfigureAwait(false);
+            }
+            catch
+            {
+                await _owner.DiscardFailedDirectEventMutationAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+
+        private async Task MutateAsync(Func<IEvents, Task> mutation, CancellationToken ct)
+        {
+            await MutateAsync(
+                async store =>
+                {
+                    await mutation(store).ConfigureAwait(false);
+                    return true;
+                },
+                ct).ConfigureAwait(false);
         }
 
         public async Task<IReadOnlyList<IEvent>> Append(string streamId, IEnumerable<object> events, Dictionary<string, string>? headers = null, CancellationToken ct = default)
         {
-            var result = await _inner.Append(streamId, events, headers, ct).ConfigureAwait(false);
+            var result = await MutateAsync(store => store.Append(streamId, events, headers, ct), ct).ConfigureAwait(false);
             foreach (var evt in result)
             {
                 _owner._appendedEvents.Add(evt);
@@ -2763,7 +4266,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
 
         public async Task<IReadOnlyList<IEvent>> Append(string streamId, long expectedVersion, IEnumerable<object> events, CancellationToken ct = default)
         {
-            var result = await _inner.Append(streamId, expectedVersion, events, ct).ConfigureAwait(false);
+            var result = await MutateAsync(store => store.Append(streamId, expectedVersion, events, ct), ct).ConfigureAwait(false);
             foreach (var evt in result)
             {
                 _owner._appendedEvents.Add(evt);
@@ -2774,7 +4277,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
 
         public async Task<IReadOnlyList<IEvent>> AppendOptimistic(string streamId, long lastKnownVersion, IEnumerable<object> events, CancellationToken ct = default)
         {
-            var result = await _inner.AppendOptimistic(streamId, lastKnownVersion, events, ct).ConfigureAwait(false);
+            var result = await MutateAsync(store => store.AppendOptimistic(streamId, lastKnownVersion, events, ct), ct).ConfigureAwait(false);
             foreach (var evt in result)
             {
                 _owner._appendedEvents.Add(evt);
@@ -2785,7 +4288,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
 
         public async Task<IReadOnlyList<IEvent>> AppendExclusive(string streamId, IEnumerable<object> events, CancellationToken ct = default)
         {
-            var result = await _inner.AppendExclusive(streamId, events, ct).ConfigureAwait(false);
+            var result = await MutateAsync(store => store.AppendExclusive(streamId, events, ct), ct).ConfigureAwait(false);
             foreach (var evt in result)
             {
                 _owner._appendedEvents.Add(evt);
@@ -2796,7 +4299,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
 
         public async Task<IReadOnlyList<IEvent>> AppendOptimistic(Guid streamId, long lastKnownVersion, IEnumerable<object> events, CancellationToken ct = default)
         {
-            var result = await _inner.AppendOptimistic(streamId, lastKnownVersion, events, ct).ConfigureAwait(false);
+            var result = await MutateAsync(store => store.AppendOptimistic(streamId, lastKnownVersion, events, ct), ct).ConfigureAwait(false);
             foreach (var evt in result)
             {
                 _owner._appendedEvents.Add(evt);
@@ -2807,7 +4310,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
 
         public async Task<IReadOnlyList<IEvent>> AppendExclusive(Guid streamId, IEnumerable<object> events, CancellationToken ct = default)
         {
-            var result = await _inner.AppendExclusive(streamId, events, ct).ConfigureAwait(false);
+            var result = await MutateAsync(store => store.AppendExclusive(streamId, events, ct), ct).ConfigureAwait(false);
             foreach (var evt in result)
             {
                 _owner._appendedEvents.Add(evt);
@@ -2820,7 +4323,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         {
             // Marten's StartStream is commonly called without awaiting before SaveChangesAsync.
             // Complete the append here so that compatibility pattern still feeds inline projections.
-            var result = _inner.Append(streamId, events, headers: null, ct).GetAwaiter().GetResult();
+            var result = MutateAsync(store => store.Append(streamId, events, headers: null, ct), ct).GetAwaiter().GetResult();
             foreach (var evt in result)
             {
                 _owner._appendedEvents.Add(evt);
@@ -2831,7 +4334,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
 
         public async Task<FetchForWritingResult<T>> FetchForWritingAsync<T>(string streamId, CancellationToken ct = default) where T : class
         {
-            var result = await _inner.FetchForWritingAsync<T>(streamId, ct).ConfigureAwait(false);
+            var result = await ReadStore.FetchForWritingAsync<T>(streamId, ct).ConfigureAwait(false);
             _owner._fetchForWritingResults.Add(result);
             return result;
         }
@@ -2855,13 +4358,13 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             T? state = default,
             long? fromVersion = null,
             CancellationToken ct = default) where T : class
-            => _inner.AggregateStreamAsync(streamId, version, timestamp, state, fromVersion, ct);
+            => ReadStore.AggregateStreamAsync(streamId, version, timestamp, state, fromVersion, ct);
 
         public Task<StreamState?> FetchStreamStateAsync(string streamId, CancellationToken ct = default)
-            => _inner.FetchStreamStateAsync(streamId, ct);
+            => ReadStore.FetchStreamStateAsync(streamId, ct);
 
         public Task<StreamState?> FetchStreamStateAsync(Guid streamId, CancellationToken ct = default)
-            => _inner.FetchStreamStateAsync(streamId, ct);
+            => ReadStore.FetchStreamStateAsync(streamId, ct);
 
         public Task<IReadOnlyList<IEvent>> FetchStreamAsync(
             string streamId,
@@ -2869,7 +4372,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             DateTimeOffset? timestamp = null,
             long? fromVersion = null,
             CancellationToken ct = default)
-            => _inner.FetchStreamAsync(streamId, version, timestamp, fromVersion, ct);
+            => ReadStore.FetchStreamAsync(streamId, version, timestamp, fromVersion, ct);
 
         public Task<string> StartStream<T>(string streamId, IEnumerable<object> events, CancellationToken ct = default)
             => StartStream(streamId, events, ct);
@@ -2878,21 +4381,21 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             => StartStream(streamId.ToString("D"), events, ct);
 
         public Task<IReadOnlyList<IEvent>> FetchStream(string streamId, CancellationToken ct = default)
-            => _inner.FetchStream(streamId, ct);
+            => ReadStore.FetchStream(streamId, ct);
 
         public Task<IReadOnlyList<IEvent>> FetchAllAfterSequence(
             long sequence, CancellationToken ct = default)
-            => _inner.FetchAllAfterSequence(sequence, ct);
+            => ReadStore.FetchAllAfterSequence(sequence, ct);
 
         public Task ArchiveStream(string streamId, CancellationToken ct = default)
-            => _inner.ArchiveStream(streamId, ct);
+            => MutateAsync(store => store.ArchiveStream(streamId, ct), ct);
 
         public Task ArchiveStream(Guid streamId, CancellationToken ct = default)
-            => _inner.ArchiveStream(streamId, ct);
+            => MutateAsync(store => store.ArchiveStream(streamId, ct), ct);
 
         public async Task<IReadOnlyList<IEvent>> WriteTombstone(string streamId, long version, CancellationToken ct = default)
         {
-            var result = await _inner.WriteTombstone(streamId, version, ct).ConfigureAwait(false);
+            var result = await MutateAsync(store => store.WriteTombstone(streamId, version, ct), ct).ConfigureAwait(false);
             foreach (var evt in result)
             {
                 _owner._appendedEvents.Add(evt);
@@ -2907,35 +4410,35 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             CancellationToken ct = default)
         {
             // Bulk insert doesn't add to _appendedEvents since it bypasses per-stream tracking
-            return await _inner.BulkInsertEventsAsync(streams, batchSize, ct).ConfigureAwait(false);
+            return await ReadStore.BulkInsertEventsAsync(streams, batchSize, ct).ConfigureAwait(false);
         }
 
         public Task<T?> AggregateStreamToLastKnownAsync<T>(string streamId, CancellationToken ct = default) where T : class
-            => _inner.AggregateStreamToLastKnownAsync<T>(streamId, ct);
+            => ReadStore.AggregateStreamToLastKnownAsync<T>(streamId, ct);
 
         public Task CompactStreamAsync<T>(string streamId, Action<CompactStreamOptions>? configure = null, CancellationToken ct = default) where T : class
-            => _inner.CompactStreamAsync<T>(streamId, configure, ct);
+            => ReadStore.CompactStreamAsync<T>(streamId, configure, ct);
 
         public Task<FetchForWritingResult<T>?> FetchForExclusiveWriting<T>(string streamId, CancellationToken ct = default) where T : class
-            => _inner.FetchForExclusiveWriting<T>(streamId, ct);
+            => ReadStore.FetchForExclusiveWriting<T>(streamId, ct);
 
         public ISableQueryable<T> QueryRawEventDataOnly<T>() where T : class
-            => _inner.QueryRawEventDataOnly<T>();
+            => ReadStore.QueryRawEventDataOnly<T>();
 
         public ISableQueryable<IEvent> QueryAllRawEvents()
-            => _inner.QueryAllRawEvents();
+            => ReadStore.QueryAllRawEvents();
 
         public IEvent BuildEvent(object data)
-            => _inner.BuildEvent(data);
+            => ReadStore.BuildEvent(data);
 
         public Task OverwriteEventAsync(IEvent e, CancellationToken ct = default)
-            => _inner.OverwriteEventAsync(e, ct);
+            => ReadStore.OverwriteEventAsync(e, ct);
 
         public Task DeleteSingleEventAsync(string streamId, long eventSequence, CancellationToken ct = default)
-            => _inner.DeleteSingleEventAsync(streamId, eventSequence, ct);
+            => ReadStore.DeleteSingleEventAsync(streamId, eventSequence, ct);
 
         public Task<bool> EventsExistAsync(EventTagQuery query, CancellationToken ct = default)
-            => _inner.EventsExistAsync(query, ct);
+            => ReadStore.EventsExistAsync(query, ct);
     }
 }
 

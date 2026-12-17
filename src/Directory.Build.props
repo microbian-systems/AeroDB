@@ -8,14 +8,14 @@
 		<TargetFramework
 			Condition="'$(UseMaui)' != 'true' AND
                  '$(ManageTargetFrameworkIndependently)' != 'true' AND
-                 '$(TargetFrameworks)' == ''">net10.0</TargetFramework>
+                 '$(TargetFrameworks)' == ''">net11.0</TargetFramework>
 
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
 	</PropertyGroup>
 
 	<PropertyGroup Label="Package information">
-		<VersionPrefix>0.0.9.6</VersionPrefix>
+		<VersionPrefix>0.0.9.7</VersionPrefix>
 		<VersionSuffix>alpha</VersionSuffix>
 		<Authors>Microbians</Authors>
 		<Company>Microbian Systems</Company>

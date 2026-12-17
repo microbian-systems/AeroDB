@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\AeroDB.Sable\AeroDB.Sable.csproj" />
+    <PackageReference Include="SurrealDb.Net" />
   </ItemGroup>
 
   <ItemGroup>
@@ -24,7 +25,6 @@
     <PackageReference Include="Microsoft.Extensions.Identity.Stores" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
-    <PackageReference Include="SurrealDb.Net" />
   </ItemGroup>
 
 </Project>

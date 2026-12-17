@@ -8,6 +8,14 @@ using SurrealDb.Net.Models;
 
 namespace AeroDB.Sable;
 
+/// <summary>The authority level used to sign in a SurrealDB system account.</summary>
+public enum SystemAuthenticationScope
+{
+    Root,
+    Namespace,
+    Database
+}
+
 /// <summary>The main configuration object for a AeroDB.Sable document store. Configures database connection settings, schema generation mode, projections, event sourcing, multi-tenancy, and all other store behaviors.</summary>
 public class StoreOptions : IReadOnlyStoreOptions
 {
@@ -22,6 +30,21 @@ public class StoreOptions : IReadOnlyStoreOptions
     public string? Username { get; set; }
     public string? Password { get; set; }
     public string? Token { get; set; }
+
+    /// <summary>
+    /// System-account authority, fixed when a store is constructed. Namespace and
+    /// Database require explicit credentials and a fixed namespace/database;
+    /// they cannot be combined with record access, bearer tokens or DatabasePerTenant.
+    /// Configure all scoped connection options before constructing the store.
+    /// </summary>
+    public SystemAuthenticationScope SystemAuthenticationScope { get; set; } = SystemAuthenticationScope.Root;
+
+    /// <summary>
+    /// Explicit record-account sign-in for this store's fixed namespace/database.
+    /// Cannot be combined with system credentials, a token, or DatabasePerTenant.
+    /// The database access method must accept the variables <c>user</c> and <c>pass</c>.
+    /// </summary>
+    public RecordAccessCredentials? RecordAccess { get; set; }
 
     public SchemaOptions Schema { get; } = new();
 
@@ -431,6 +454,30 @@ public class SchemaOptions
             return mapping;
         }
         return (DocumentMapping<T>)existing;
+    }
+
+    /// <summary>
+    /// Resolves the SurrealDB table name for <typeparamref name="T"/>, including
+    /// any explicit <see cref="DocumentMapping{T}.TableName(string)"/> override.
+    /// Use this for raw SurrealQL so it addresses the same table as typed sessions.
+    /// </summary>
+    public string TableNameFor<T>() => TableNameFor(typeof(T));
+
+    /// <summary>
+    /// Resolves the SurrealDB table name for <paramref name="documentType"/>,
+    /// including any explicit document mapping override.
+    /// </summary>
+    public string TableNameFor(Type documentType)
+    {
+        ArgumentNullException.ThrowIfNull(documentType);
+
+        if (Mappings.TryGetValue(documentType, out var mapping)
+            && mapping.TableNameOverride is { } tableName)
+        {
+            return tableName;
+        }
+
+        return Metadata.MetadataDispatch.GetTableName(documentType, this);
     }
 
     internal void ResolveRelationships()

@@ -113,10 +113,22 @@ internal class FilteredPatchExpression<T> : IPatchExpression<T>, IDeferredPatch 
 
         if (updateOps.Count > 0)
         {
-            var sets = updateOps.Select(o => MapOperation(o, schema).ToSurrealQL()).ToList();
+            var parameters = new Dictionary<string, object?>(StringComparer.Ordinal);
+            var documentSession = (DocumentSession)session;
+            var sets = updateOps.Select(o =>
+            {
+                var mapped = MapOperation(o, schema);
+                return mapped.ToSurrealQL(value =>
+                    documentSession.TryCreateNativeValueParameter(value, parameters, out var reference)
+                        ? reference
+                        : mapped.FormatValue(value));
+            }).ToList();
             var surql = $"UPDATE {table} SET {string.Join(", ", sets)} WHERE {whereClause};";
             _logger.LogDebug("Applying filtered patch: {SurrealQL}", surql);
-            await surrealdbSession.RawQuery(surql, null, ct).ConfigureAwait(false);
+            var response = await EmbeddedTransactionRawQuery
+                .ExecuteAsync(surrealdbSession, surql, parameters.Count == 0 ? null : parameters, ct)
+                .ConfigureAwait(false);
+            response.EnsureAllOks();
         }
 
         // Rename operations require ALTER TABLE (not filterable by WHERE)
@@ -125,7 +137,10 @@ internal class FilteredPatchExpression<T> : IPatchExpression<T>, IDeferredPatch 
             var mapped = MapOperation(op, schema);
             var surql = $"ALTER TABLE {table} RENAME COLUMN `{mapped.OldName}` TO `{mapped.FieldName}`;";
             _logger.LogDebug("Applying rename: {SurrealQL}", surql);
-            await surrealdbSession.RawQuery(surql, null, ct).ConfigureAwait(false);
+            var response = await EmbeddedTransactionRawQuery
+                .ExecuteAsync(surrealdbSession, surql, null, ct)
+                .ConfigureAwait(false);
+            response.EnsureAllOks();
         }
 
         // Expose patch context to listeners, if available

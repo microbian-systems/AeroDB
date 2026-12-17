@@ -24,6 +24,204 @@ public class ConcurrencyTests
     /// </summary>
     private static DocumentSession AsDoc(IDocumentSession s) => (DocumentSession)s;
 
+    [Test]
+    public async Task Per_document_concurrency_mapping_tracks_versions_and_rejects_stale_updates()
+    {
+        await using var store = await TestHarness.CreateStoreAsync(options =>
+        {
+            var mapping = options.Schema.For<VersionedPerson>();
+            mapping.UseOptimisticConcurrency = true;
+            mapping.SetSchemaMode(SchemaMode.Flexible);
+        });
+
+        var person = new VersionedPerson { Name = "Mapped concurrency", Age = 20 };
+        await using (var seed = await store.OpenSessionAsync(new SessionOptions()))
+        {
+            seed.Store(person);
+            await seed.SaveChangesAsync();
+        }
+        person.Version.ShouldBe(1);
+
+        await using var first = await store.OpenSessionAsync(new SessionOptions());
+        await using var second = await store.OpenSessionAsync(new SessionOptions());
+        var firstCopy = await first.LoadAsync<VersionedPerson>(person.Id!);
+        var secondCopy = await second.LoadAsync<VersionedPerson>(person.Id!);
+        firstCopy.ShouldNotBeNull();
+        secondCopy.ShouldNotBeNull();
+
+        firstCopy.Name = "First writer";
+        first.Store(firstCopy);
+        await first.SaveChangesAsync();
+        firstCopy.Version.ShouldBe(2);
+
+        secondCopy.Name = "Stale writer";
+        second.Store(secondCopy);
+        var exception = await Should.ThrowAsync<ConcurrencyException>(
+            () => second.SaveChangesAsync());
+
+        exception.ExpectedVersion.ShouldBe(1);
+        exception.ActualVersion.ShouldBe(2);
+    }
+
+    [Test]
+    public async Task Public_update_params_increments_and_persists_a_tracked_document_version()
+    {
+        await using var store = await TestHarness.CreateStoreAsync(options =>
+        {
+            var mapping = options.Schema.For<VersionedPerson>();
+            mapping.UseOptimisticConcurrency = true;
+            mapping.SetSchemaMode(SchemaMode.Flexible);
+        });
+
+        var person = new VersionedPerson { Name = "Before explicit update", Age = 20 };
+        await using (var seed = await store.OpenSessionAsync(new SessionOptions()))
+        {
+            seed.Store(person);
+            await seed.SaveChangesAsync();
+        }
+
+        person.Version.ShouldBe(1);
+
+        await using (var updater = await store.OpenSessionAsync(new SessionOptions()))
+        {
+            var tracked = await updater.LoadAsync<VersionedPerson>(person.Id!);
+            tracked.ShouldNotBeNull();
+            tracked.Name = "After explicit update";
+            updater.Update(tracked);
+            await updater.SaveChangesAsync();
+            tracked.Version.ShouldBe(2);
+        }
+
+        await using var verification = await store.OpenSessionAsync(new SessionOptions());
+        var persisted = await verification.LoadAsync<VersionedPerson>(person.Id!);
+        persisted.ShouldNotBeNull();
+        persisted.Name.ShouldBe("After explicit update");
+        persisted.Version.ShouldBe(2);
+    }
+
+    [Test]
+    public async Task Public_update_enumerable_rejects_a_stale_update_and_preserves_the_winner()
+    {
+        await using var store = await TestHarness.CreateStoreAsync(options =>
+        {
+            var mapping = options.Schema.For<VersionedPerson>();
+            mapping.UseOptimisticConcurrency = true;
+            mapping.SetSchemaMode(SchemaMode.Flexible);
+        });
+
+        var person = new VersionedPerson { Name = "Original", Age = 20 };
+        await using (var seed = await store.OpenSessionAsync(new SessionOptions()))
+        {
+            seed.Store(person);
+            await seed.SaveChangesAsync();
+        }
+
+        person.Version.ShouldBe(1);
+
+        await using var first = await store.OpenSessionAsync(new SessionOptions());
+        await using var second = await store.OpenSessionAsync(new SessionOptions());
+        var winner = await first.LoadAsync<VersionedPerson>(person.Id!);
+        var stale = await second.LoadAsync<VersionedPerson>(person.Id!);
+        winner.ShouldNotBeNull();
+        stale.ShouldNotBeNull();
+        winner.Version.ShouldBe(1);
+        stale.Version.ShouldBe(1);
+
+        winner.Name = "Winner";
+        IEnumerable<VersionedPerson> winnerBatch = [winner];
+        first.Update(winnerBatch);
+        await first.SaveChangesAsync();
+
+        stale.Name = "Stale";
+        second.Update(stale);
+        var exception = await Should.ThrowAsync<ConcurrencyException>(() => second.SaveChangesAsync());
+        exception.ExpectedVersion.ShouldBe(1);
+        exception.ActualVersion.ShouldBe(2);
+
+        await using var verification = await store.OpenSessionAsync(new SessionOptions());
+        var persisted = await verification.LoadAsync<VersionedPerson>(person.Id!);
+        persisted.ShouldNotBeNull();
+        persisted.Name.ShouldBe("Winner");
+        persisted.Version.ShouldBe(2);
+    }
+
+    [Test]
+    public async Task Public_update_enumerable_increments_and_persists_every_tracked_document_version()
+    {
+        await using var store = await TestHarness.CreateStoreAsync(options =>
+        {
+            var mapping = options.Schema.For<VersionedPerson>();
+            mapping.UseOptimisticConcurrency = true;
+            mapping.SetSchemaMode(SchemaMode.Flexible);
+        });
+
+        var firstPerson = new VersionedPerson { Name = "First before enumerable update", Age = 20 };
+        var secondPerson = new VersionedPerson { Name = "Second before enumerable update", Age = 30 };
+        await using (var seed = await store.OpenSessionAsync(new SessionOptions()))
+        {
+            seed.Store(firstPerson, secondPerson);
+            await seed.SaveChangesAsync();
+        }
+
+        firstPerson.Version.ShouldBe(1);
+        secondPerson.Version.ShouldBe(1);
+
+        await using (var updater = await store.OpenSessionAsync(new SessionOptions()))
+        {
+            var firstTracked = await updater.LoadAsync<VersionedPerson>(firstPerson.Id!);
+            var secondTracked = await updater.LoadAsync<VersionedPerson>(secondPerson.Id!);
+            firstTracked.ShouldNotBeNull();
+            secondTracked.ShouldNotBeNull();
+            firstTracked.Name = "First after enumerable update";
+            secondTracked.Name = "Second after enumerable update";
+            IEnumerable<VersionedPerson> trackedBatch = [firstTracked, secondTracked];
+            updater.Update(trackedBatch);
+            await updater.SaveChangesAsync();
+            firstTracked.Version.ShouldBe(2);
+            secondTracked.Version.ShouldBe(2);
+        }
+
+        await using var verification = await store.OpenSessionAsync(new SessionOptions());
+        var persistedFirst = await verification.LoadAsync<VersionedPerson>(firstPerson.Id!);
+        var persistedSecond = await verification.LoadAsync<VersionedPerson>(secondPerson.Id!);
+        persistedFirst.ShouldNotBeNull();
+        persistedSecond.ShouldNotBeNull();
+        persistedFirst.Name.ShouldBe("First after enumerable update");
+        persistedSecond.Name.ShouldBe("Second after enumerable update");
+        persistedFirst.Version.ShouldBe(2);
+        persistedSecond.Version.ShouldBe(2);
+    }
+
+    [Test]
+    public async Task Public_update_with_concurrency_disabled_preserves_version_and_persists_changes()
+    {
+        await using var store = await TestHarness.CreateStoreAsync();
+        const string id = "public_update_concurrency_disabled";
+        await using (var seed = AsDoc(await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None })))
+        {
+            await seed.Session.RawQuery(
+                $"CREATE versioned_person:{id} CONTENT {{ name: 'Before public update', age: 20, version: 1 }};",
+                null);
+        }
+
+        await using (var updater = await store.OpenSessionAsync(new SessionOptions()))
+        {
+            var tracked = await updater.LoadAsync<VersionedPerson>(id);
+            tracked.ShouldNotBeNull();
+            tracked.Version.ShouldBe(1);
+            tracked.Name = "After public update";
+            updater.Update(tracked);
+            await updater.SaveChangesAsync();
+            tracked.Version.ShouldBe(1);
+        }
+
+        await using var verification = await store.OpenSessionAsync(new SessionOptions());
+        var persisted = await verification.LoadAsync<VersionedPerson>(id);
+        persisted.ShouldNotBeNull();
+        persisted.Name.ShouldBe("After public update");
+        persisted.Version.ShouldBe(1);
+    }
+
     /// <summary>
     /// A new <see cref="VersionedPerson"/> starts at Version=0.
     /// On first save it should be incremented to 1 without error,
@@ -64,10 +262,10 @@ public class ConcurrencyTests
         });
         await using var session = AsDoc(await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None }));
 
-        // Use RawQuery to create an entity with an explicit Version field.
+        // Use RawQuery to create an entity with an explicit physical version field.
         const string id = "no_conflict_test";
         await session.Session.RawQuery(
-            $"CREATE versioned_person:{id} CONTENT {{ Name: 'NoConflict', Age: 25, Version: 1 }};",
+            $"CREATE versioned_person:{id} CONTENT {{ name: 'NoConflict', age: 25, version: 1 }};",
             null);
 
         // Load via LoadAsync — this auto-tracks the version
@@ -102,7 +300,7 @@ public class ConcurrencyTests
         await using (var seedSession = AsDoc(await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None })))
         {
             await seedSession.Session.RawQuery(
-                $"CREATE versioned_person:{id} CONTENT {{ Name: 'ConflictTest', Age: 10, Version: 1 }};",
+                $"CREATE versioned_person:{id} CONTENT {{ name: 'ConflictTest', age: 10, version: 1 }};",
                 null);
         }
 
@@ -140,6 +338,54 @@ public class ConcurrencyTests
     }
 
     /// <summary>
+    /// LINQ materialization must capture the original version just like
+    /// LoadAsync so Store cannot recreate a document deleted by another session.
+    /// </summary>
+    [Test]
+    public async Task Concurrency_query_loaded_document_deleted_by_another_session_throws()
+    {
+        await using var store = await TestHarness.CreateStoreAsync(options =>
+        {
+            options.UseOptimisticConcurrency = true;
+        });
+
+        const string id = "query_delete_conflict";
+        await using (var seedSession = await store.OpenSessionAsync(new SessionOptions()))
+        {
+            seedSession.Store(new VersionedPerson
+            {
+                Id = new SurrealDb.Net.Models.RecordIdOf<string>("versioned_person", id),
+                Name = "Query loaded",
+                Age = 30
+            });
+            await seedSession.SaveChangesAsync();
+        }
+
+        await using var staleSession = await store.OpenSessionAsync(
+            new SessionOptions { Tracking = DocumentTracking.IdentityOnly });
+        await using var deleteSession = await store.OpenSessionAsync(
+            new SessionOptions { Tracking = DocumentTracking.IdentityOnly });
+
+        var stale = await staleSession.Query<VersionedPerson>()
+            .FirstOrDefaultAsync(person => person.Name == "Query loaded");
+        stale.ShouldNotBeNull();
+
+        var current = await deleteSession.LoadAsync<VersionedPerson>(id);
+        current.ShouldNotBeNull();
+        deleteSession.Delete(current);
+        await deleteSession.SaveChangesAsync();
+
+        stale.Name = "Must not be recreated";
+        staleSession.Store(stale);
+
+        var exception = await Should.ThrowAsync<ConcurrencyException>(
+            () => staleSession.SaveChangesAsync());
+
+        exception.ExpectedVersion.ShouldBe(stale.Version);
+        exception.ActualVersion.ShouldBe(0);
+    }
+
+    /// <summary>
     /// When optimistic concurrency is disabled, conflicting modifications
     /// should silently succeed (last-write-wins).
     /// </summary>
@@ -153,7 +399,7 @@ public class ConcurrencyTests
         await using (var seedSession = AsDoc(await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None })))
         {
             await seedSession.Session.RawQuery(
-                $"CREATE versioned_person:{id} CONTENT {{ Name: 'NoConcurrency', Age: 5, Version: 1 }};",
+                $"CREATE versioned_person:{id} CONTENT {{ name: 'NoConcurrency', age: 5, version: 1 }};",
                 null);
         }
 
@@ -191,10 +437,10 @@ public class ConcurrencyTests
         });
         await using var session = AsDoc(await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None }));
 
-        // Use RawQuery to create with an explicit version field
+        // Use RawQuery to create with the mapped physical version field.
         const string id = "attr_test";
         await session.Session.RawQuery(
-            $"CREATE attributed_person:{id} CONTENT {{ Name: 'AttrTest', Age: 30, DocumentVersion: 1 }};",
+            $"CREATE attributed_person:{id} CONTENT {{ name: 'AttrTest', age: 30, document_version: 1 }};",
             null);
 
         // Load via LoadAsync — auto-tracks version

@@ -20,6 +20,75 @@ internal static class CborResultReader
     private const ulong GeometryLineTag = 89;
     private const ulong GeometryPolygonTag = 90;
 
+    internal enum StrictPocoResultStatus
+    {
+        EmptyProviderResponse,
+        EmptyRows,
+        Rows,
+        Unreadable
+    }
+
+    /// <summary>
+    /// Strictly reads one SELECT result without conflating an empty successful array
+    /// with a missing or malformed provider response.
+    /// </summary>
+    internal static StrictPocoResultStatus ReadPocoResultStrict(
+        SurrealDbResponse response,
+        int index,
+        out List<Dictionary<string, object?>> records)
+    {
+        records = [];
+        if (response.Count == 0)
+            return StrictPocoResultStatus.EmptyProviderResponse;
+        if (!TryGetBinaryResult(response, index, out var mem))
+            return StrictPocoResultStatus.Unreadable;
+
+        return ReadPocoResultStrict(mem, out records);
+    }
+
+    /// <summary>
+    /// Strictly decodes one raw SELECT-result CBOR buffer. This seam keeps
+    /// malformed-row handling testable without constructing provider internals.
+    /// </summary>
+    internal static StrictPocoResultStatus ReadPocoResultStrict(
+        ReadOnlyMemory<byte> cbor,
+        out List<Dictionary<string, object?>> records)
+    {
+        records = [];
+        if (cbor.IsEmpty)
+            return StrictPocoResultStatus.Unreadable;
+
+        try
+        {
+            var reader = new CborReader(cbor.Span);
+            if (reader.GetCurrentDataItemType() != CborDataItemType.Array)
+                return StrictPocoResultStatus.Unreadable;
+
+            reader.ReadBeginArray();
+            var size = reader.ReadSize();
+            if (size == 0)
+                return StrictPocoResultStatus.EmptyRows;
+
+            records = new List<Dictionary<string, object?>>(size);
+            for (var i = 0; i < size; i++)
+            {
+                var row = ReadCborMapIntoDictionary(ref reader);
+                if (row is null)
+                {
+                    records = [];
+                    return StrictPocoResultStatus.Unreadable;
+                }
+                records.Add(row);
+            }
+            return StrictPocoResultStatus.Rows;
+        }
+        catch (CborException)
+        {
+            records = [];
+            return StrictPocoResultStatus.Unreadable;
+        }
+    }
+
     /// <summary>
     /// Reads the raw CBOR result at the given index and returns it as a list of dictionaries.
     /// </summary>
@@ -136,7 +205,7 @@ internal static class CborResultReader
         return single is null ? [] : [single];
     }
 
-    private static Dictionary<string, object?>? ReadCborMapIntoDictionary(ref CborReader reader)
+    internal static Dictionary<string, object?>? ReadCborMapIntoDictionary(ref CborReader reader)
     {
         if (reader.GetCurrentDataItemType() == CborDataItemType.Null)
         {
@@ -183,9 +252,10 @@ internal static class CborResultReader
 
         return itemType switch
         {
-            CborDataItemType.Null => reader.ReadNull(),
+            CborDataItemType.Null => ReadNullIntoObject(ref reader),
             CborDataItemType.Boolean => reader.ReadBoolean(),
             CborDataItemType.String => reader.ReadString(),
+            CborDataItemType.ByteString => reader.ReadByteString().ToArray(),
             CborDataItemType.Signed => reader.ReadInt64(),
             CborDataItemType.Unsigned => reader.ReadUInt64(),
             CborDataItemType.Single => reader.ReadSingle(),
@@ -194,6 +264,12 @@ internal static class CborResultReader
             CborDataItemType.Array => ReadCborArrayValuesIntoList(ref reader),
             _ => SkipAndReturnNull(ref reader),
         };
+    }
+
+    private static object? ReadNullIntoObject(ref CborReader reader)
+    {
+        reader.ReadNull();
+        return null;
     }
 
     private static object? ReadTaggedValueIntoObject(ref CborReader reader, ulong semanticTag)

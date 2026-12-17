@@ -9,32 +9,37 @@ namespace AeroDB.Sable.LiveQuery;
 internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : class
 {
     private readonly Channel<AeroDBLiveChange<T>> _channel;
-    private readonly SurrealDbLiveQuery<T>? _sdkLive;
+    private readonly SurrealDbLiveQuery<LiveQueryRow>? _sdkLive;
     private readonly IAsyncEnumerable<SurrealDbLiveQueryResponse>? _testSource;
     private readonly IReadOnlyList<Action<T>>? _onCreated;
     private readonly IReadOnlyList<Action<T>>? _onUpdated;
     private readonly IReadOnlyList<Action<T>>? _onDeleted;
     private readonly IReadOnlyList<Action>? _onOpen;
     private readonly ILogger<SurrealAeroDBLiveQuery<T>> _logger;
+    private readonly StoreOptions _options;
     private readonly CancellationTokenSource _cts = new();
 
     private Task? _readLoop;
     private Task? _callbackLoop;
     private int _changesConsumed; // 0 = available, 1 = consumed, guards against double-enumeration
+    private int _stopping;
+    private int _disposed;
+    private bool _closeWritten;
 
     /// <summary>
     /// Production constructor: wraps a real <see cref="SurrealDbLiveQuery{T}"/> from the SDK.
     /// </summary>
     internal SurrealAeroDBLiveQuery(
-        SurrealDbLiveQuery<T> sdkLive,
+        SurrealDbLiveQuery<LiveQueryRow> sdkLive,
         IReadOnlyList<Action<T>>? onCreated,
         IReadOnlyList<Action<T>>? onUpdated,
         IReadOnlyList<Action<T>>? onDeleted,
         IReadOnlyList<Action>? onOpen,
         int channelCapacity,
         BoundedChannelFullMode fullMode,
-        ILogger<SurrealAeroDBLiveQuery<T>> logger)
-        : this(onCreated, onUpdated, onDeleted, onOpen, channelCapacity, fullMode, logger)
+        ILogger<SurrealAeroDBLiveQuery<T>> logger,
+        StoreOptions options)
+        : this(onCreated, onUpdated, onDeleted, onOpen, channelCapacity, fullMode, logger, options)
     {
         _sdkLive = sdkLive;
     }
@@ -51,8 +56,9 @@ internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : 
         IReadOnlyList<Action>? onOpen,
         int channelCapacity,
         BoundedChannelFullMode fullMode,
-        ILogger<SurrealAeroDBLiveQuery<T>> logger)
-        : this(onCreated, onUpdated, onDeleted, onOpen, channelCapacity, fullMode, logger)
+        ILogger<SurrealAeroDBLiveQuery<T>> logger,
+        StoreOptions? options = null)
+        : this(onCreated, onUpdated, onDeleted, onOpen, channelCapacity, fullMode, logger, options ?? new StoreOptions())
     {
         _testSource = source;
     }
@@ -64,13 +70,15 @@ internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : 
         IReadOnlyList<Action>? onOpen,
         int channelCapacity,
         BoundedChannelFullMode fullMode,
-        ILogger<SurrealAeroDBLiveQuery<T>> logger)
+        ILogger<SurrealAeroDBLiveQuery<T>> logger,
+        StoreOptions options)
     {
         _onCreated = onCreated;
         _onUpdated = onUpdated;
         _onDeleted = onDeleted;
         _onOpen = onOpen;
         _logger = logger;
+        _options = options;
 
         _channel = Channel.CreateBounded<AeroDBLiveChange<T>>(
             new BoundedChannelOptions(channelCapacity)
@@ -109,15 +117,18 @@ internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : 
     /// </summary>
     private async Task ReadFromSdkAsync(CancellationToken ct)
     {
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token);
+        var readToken = linkedCts.Token;
         // Use test source if provided, otherwise read from the SDK live query
         var source = _testSource ?? _sdkLive!;
 
         try
         {
-            await foreach (var response in source.WithCancellation(ct).ConfigureAwait(false))
+            await foreach (var response in source.WithCancellation(readToken).ConfigureAwait(false))
             {
                 var change = MapToAeroDBChange(response);
-                await _channel.Writer.WriteAsync(change, ct).ConfigureAwait(false);
+                await _channel.Writer.WriteAsync(change, readToken).ConfigureAwait(false);
+                if (change.Action == AeroDBLiveAction.Closed) _closeWritten = true;
             }
         }
         catch (OperationCanceledException)
@@ -130,6 +141,12 @@ internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : 
         }
         finally
         {
+            // Cancellation may beat the SDK's local KILL response. Publish closure
+            // before completion when there is room, without blocking disposal on a
+            // full bounded channel that no consumer is draining.
+            if (_sdkLive is not null && Volatile.Read(ref _stopping) != 0 && !_closeWritten)
+                _channel.Writer.TryWrite(new AeroDBLiveChange<T>(
+                    AeroDBLiveAction.Closed, null, default, SurrealDbLiveQueryClosureReason.QueryKilled));
             _channel.Writer.TryComplete();
             _logger.LogDebug("Live query read loop completed for {Type}", typeof(T).Name);
         }
@@ -142,7 +159,7 @@ internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : 
     /// </summary>
     private async Task DispatchCallbacksAsync()
     {
-        await foreach (var change in _channel.Reader.ReadAllAsync(_cts.Token).ConfigureAwait(false))
+        await foreach (var change in _channel.Reader.ReadAllAsync().ConfigureAwait(false))
         {
             switch (change.Action)
             {
@@ -214,7 +231,7 @@ internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : 
                 ex,
                 "{Callback} handler threw for document {Id}",
                 callbackName,
-                ExtractId(document));
+                ExtractId(document, GetIdentityProperty()));
         }
     }
 
@@ -302,86 +319,75 @@ internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : 
         => _callbackLoop is null ? _channel.Reader : null;
 
     /// <summary>
-    /// C6 FIXED: Uses <see cref="ChannelWriter{T}.TryComplete"/> for idempotent completion.
-    /// Cancels the internal CTS and awaits the read loop.
+    /// Kills the SDK subscription, cancels idle or backpressured reads, and waits
+    /// for the producer and callbacks to finish. Repeated calls are harmless.
     /// </summary>
     public async Task StopAsync(CancellationToken ct = default)
     {
-        _channel.Writer.TryComplete();
-        _cts.Cancel();
+        if (Interlocked.Exchange(ref _stopping, 1) == 0)
+        {
+            try
+            {
+                if (_sdkLive is not null)
+                    await _sdkLive.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _cts.Cancel();
+            }
+        }
 
         if (_readLoop is not null)
         {
             await _readLoop.WaitAsync(ct).ConfigureAwait(false);
         }
+        else
+        {
+            _channel.Writer.TryComplete();
+        }
+        if (_callbackLoop is not null)
+            await _callbackLoop.WaitAsync(ct).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// Disposes all resources: completes the channel, cancels the CTS,
-    /// disposes the SDK live query (kills server-side query),
-    /// and awaits both loops with exception swallowing.
+    /// Stops the subscription before disposing resources. Closure is published
+    /// before completing the channel; pending callbacks can drain normally.
     /// </summary>
     public async ValueTask DisposeAsync()
     {
-        _channel.Writer.TryComplete();
-        _cts.Cancel();
-
-        try
-        {
-            // _sdkLive may be null in unit tests with mocked sessions
-            if (_sdkLive is not null)
-                await _sdkLive.DisposeAsync().ConfigureAwait(false);
-        }
-        catch
-        {
-            // Swallow dispose exceptions
-        }
-
-        try
-        {
-            if (_readLoop is not null)
-            {
-                await _readLoop.ConfigureAwait(false);
-            }
-        }
-        catch
-        {
-            // Swallow exceptions during disposal
-        }
-
-        try
-        {
-            if (_callbackLoop is not null)
-            {
-                await _callbackLoop.ConfigureAwait(false);
-            }
-        }
-        catch
-        {
-            // Swallow exceptions during disposal
-        }
-
-        _cts.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { await StopAsync().ConfigureAwait(false); }
+        catch { /* Preserve best-effort disposal after connection failure. */ }
+        finally { _cts.Dispose(); }
     }
 
     /// <summary>
     /// Maps an SDK <see cref="SurrealDbLiveQueryResponse"/> to a AeroDB.Sable <see cref="AeroDBLiveChange{T}"/>.
     /// Pattern-matches on the concrete response type.
     /// </summary>
-    private static AeroDBLiveChange<T> MapToAeroDBChange(SurrealDbLiveQueryResponse response)
+    private AeroDBLiveChange<T> MapToAeroDBChange(SurrealDbLiveQueryResponse response)
         => response switch
         {
             SurrealDbLiveQueryOpenResponse
                 => new AeroDBLiveChange<T>(AeroDBLiveAction.Open, null, default),
 
             SurrealDbLiveQueryCreateResponse<T> c
-                => new AeroDBLiveChange<T>(AeroDBLiveAction.Created, ExtractId(c.Result), c.Result),
+                => new AeroDBLiveChange<T>(AeroDBLiveAction.Created, ExtractId(c.Result, GetIdentityProperty()), c.Result),
+
+            SurrealDbLiveQueryCreateResponse<LiveQueryRow> c
+                => Materialize(AeroDBLiveAction.Created, c.Result.Fields),
 
             SurrealDbLiveQueryUpdateResponse<T> u
-                => new AeroDBLiveChange<T>(AeroDBLiveAction.Updated, ExtractId(u.Result), u.Result),
+                => new AeroDBLiveChange<T>(AeroDBLiveAction.Updated, ExtractId(u.Result, GetIdentityProperty()), u.Result),
+
+            SurrealDbLiveQueryUpdateResponse<LiveQueryRow> u
+                => Materialize(AeroDBLiveAction.Updated, u.Result.Fields),
 
             SurrealDbLiveQueryDeleteResponse<T> d
-                => new AeroDBLiveChange<T>(AeroDBLiveAction.Deleted, ExtractId(d.Result), d.Result),
+                => new AeroDBLiveChange<T>(AeroDBLiveAction.Deleted, ExtractId(d.Result, GetIdentityProperty()), d.Result),
+
+            SurrealDbLiveQueryDeleteResponse<LiveQueryRow> d
+                => Materialize(AeroDBLiveAction.Deleted, d.Result.Fields),
 
             SurrealDbLiveQueryCloseResponse close
                 => new AeroDBLiveChange<T>(AeroDBLiveAction.Closed, null, default, close.Reason),
@@ -390,22 +396,56 @@ internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : 
                     $"Unknown SurrealDbLiveQueryResponse type: {response.GetType()}")
         };
 
+    private AeroDBLiveChange<T> Materialize(
+        AeroDBLiveAction action,
+        Dictionary<string, object?> result)
+    {
+        var records = new List<Dictionary<string, object?>>
+        {
+            new(result, StringComparer.OrdinalIgnoreCase)
+        };
+        var identityProperty = GetIdentityProperty();
+        var document = InternalSessionBase.DeserializePocoFromList<T>(
+            records,
+            identityProperty,
+            _options.Schema,
+            _options.EnumStorage)
+            .SingleOrDefault();
+
+        if (document is null)
+        {
+            throw new InvalidOperationException(
+                $"Live query returned a record that could not be materialized as {typeof(T).Name}.");
+        }
+
+        return new AeroDBLiveChange<T>(action, ExtractId(document, identityProperty), document);
+    }
+
+    private string GetIdentityProperty()
+        => _options.Schema.Mappings.GetValueOrDefault(typeof(T))?.IdentityProperty ?? "Id";
+
     /// <summary>
     /// Extracts a string representation of the record ID from a document.
     /// Checks for <see cref="Record"/> base class first (fast path),
     /// then falls back to reflection on an "Id" property.
     /// </summary>
-    private static string? ExtractId(T? doc)
+    private static string? ExtractId(T? doc, string identityProperty)
     {
         if (doc is Record r)
         {
+            if (r.Id is { } recordId
+                && recordId.TryDeserializeId<object>(out var id))
+            {
+                return $"{recordId.Table}:{id}";
+            }
+
             return r.Id?.ToString();
         }
 
         // L1: Reflection fallback — consider replacing with source-generated accessor
         return doc?
             .GetType()
-            .GetProperty("Id")
+            .GetProperty(identityProperty)
             ?.GetValue(doc)
             ?.ToString();
     }

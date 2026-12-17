@@ -95,6 +95,119 @@ public class LiveQueryTests
     }
 
     [Test]
+    public async Task Changes_materializes_live_cbor_with_a_tagged_record_id_using_the_sable_poco_path()
+    {
+        // A LIVE result is one CBOR map, unlike the array returned from SELECT.
+        // id = tag 8 ["person", "alice"], name = Alice, age = 30.
+        var bytes = Convert.FromHexString("A3626964C88266706572736F6E65616C696365646E616D6565416C69636563616765181E");
+        var payload = Dahomey.Cbor.Cbor.Deserialize<LiveQueryRow>(
+            bytes.AsSpan(), AeroDB.Sable.Internals.Cbor.AeroDBCborOptions.GetCborSerializerOptions());
+
+        var source = SingleResponse(CreateCreate(payload));
+        var adapter = new SurrealAeroDBLiveQuery<Person>(source, null, null, null, null, 4096, Wait, NullPersonLogger);
+        await adapter.StartAsync();
+
+        var changes = new List<AeroDBLiveChange<Person>>();
+        await foreach (var change in adapter.Changes())
+        {
+            changes.Add(change);
+            if (change.Action == AeroDBLiveAction.Closed) break;
+        }
+
+        changes[1].Action.ShouldBe(AeroDBLiveAction.Created);
+        changes[1].Document.ShouldNotBeNull();
+        changes[1].Document!.Name.ShouldBe("Alice");
+        changes[1].Document.Age.ShouldBe(30);
+        changes[1].Id.ShouldBe("person:alice");
+    }
+
+    [Test]
+    public async Task Changes_materializes_native_record_ids_binary_values_and_guids_without_json_conversion()
+    {
+        var externalId = Guid.NewGuid();
+        var payload = new Dictionary<string, object?>
+        {
+            ["id"] = RecordId.From("binary_live_document", "42"),
+            ["payload"] = new byte[] { 1, 2, 3 },
+            ["external_id"] = externalId
+        };
+
+        var source = SingleResponse(CreateCreate(new LiveQueryRow(payload)));
+        var logger = NullLogger<SurrealAeroDBLiveQuery<LiveQueryBinaryDocument>>.Instance;
+        var adapter = new SurrealAeroDBLiveQuery<LiveQueryBinaryDocument>(source, null, null, null, null, 4096, Wait, logger);
+        await adapter.StartAsync();
+
+        var changes = new List<AeroDBLiveChange<LiveQueryBinaryDocument>>();
+        await foreach (var change in adapter.Changes())
+        {
+            changes.Add(change);
+            if (change.Action == AeroDBLiveAction.Closed) break;
+        }
+
+        changes[1].Id.ShouldBe("binary_live_document:42");
+        changes[1].Document.ShouldNotBeNull();
+        changes[1].Document!.Payload.ShouldBe(new byte[] { 1, 2, 3 });
+        changes[1].Document.ExternalId.ShouldBe(externalId);
+    }
+
+    [Test]
+    public async Task Changes_materializes_custom_long_identity_from_the_native_record_id()
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["id"] = RecordId.From("live_query_long_identity_document", 42L),
+            ["name"] = "Alice"
+        };
+
+        var source = SingleResponse(CreateCreate(new LiveQueryRow(payload)));
+        var logger = NullLogger<SurrealAeroDBLiveQuery<LiveQueryLongIdentityDocument>>.Instance;
+        var adapter = new SurrealAeroDBLiveQuery<LiveQueryLongIdentityDocument>(source, null, null, null, null, 4096, Wait, logger);
+        await adapter.StartAsync();
+
+        var changes = new List<AeroDBLiveChange<LiveQueryLongIdentityDocument>>();
+        await foreach (var change in adapter.Changes())
+        {
+            changes.Add(change);
+            if (change.Action == AeroDBLiveAction.Closed) break;
+        }
+
+        changes[1].Id.ShouldBe("42");
+        changes[1].Document.ShouldNotBeNull();
+        changes[1].Document!.Id.ShouldBe(42L);
+        changes[1].Document.Name.ShouldBe("Alice");
+    }
+
+    [Test]
+    public async Task Changes_honors_a_configured_identity_property_when_materializing_and_reporting_ids()
+    {
+        var options = new StoreOptions();
+        options.Schema.For<LiveQueryConfiguredIdentityDocument>()
+            .Identity(document => document.ExternalKey);
+        var payload = new Dictionary<string, object?>
+        {
+            ["id"] = RecordId.From("live_query_configured_identity_document", "external-42"),
+            ["name"] = "Alice"
+        };
+
+        var source = SingleResponse(CreateCreate(new LiveQueryRow(payload)));
+        var logger = NullLogger<SurrealAeroDBLiveQuery<LiveQueryConfiguredIdentityDocument>>.Instance;
+        var adapter = new SurrealAeroDBLiveQuery<LiveQueryConfiguredIdentityDocument>(source, null, null, null, null, 4096, Wait, logger, options);
+        await adapter.StartAsync();
+
+        var changes = new List<AeroDBLiveChange<LiveQueryConfiguredIdentityDocument>>();
+        await foreach (var change in adapter.Changes())
+        {
+            changes.Add(change);
+            if (change.Action == AeroDBLiveAction.Closed) break;
+        }
+
+        changes[1].Id.ShouldBe("external-42");
+        changes[1].Document.ShouldNotBeNull();
+        changes[1].Document!.ExternalKey.ShouldBe("external-42");
+        changes[1].Document.Name.ShouldBe("Alice");
+    }
+
+    [Test]
     public async Task Changes_receives_updated_event()
     {
         var bob = new Person { Name = "Bob", Age = 25 };
@@ -238,13 +351,18 @@ public class LiveQueryTests
         var p1 = new Person { Name = "Good1", Age = 1 };
         var p2 = new Person { Name = "Good2", Age = 2 };
         var source = MultipleResponses(new SurrealDbLiveQueryResponse[] { CreateCreate(p1), CreateCreate(p2) });
-        Person? received = null; var tcs = new TaskCompletionSource();
+        var received = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var adapter = new SurrealAeroDBLiveQuery<Person>(source,
-            new Action<Person>[] { p => throw new InvalidOperationException("Intentional failure"), p => { received = p; tcs.TrySetResult(); } },
+            new Action<Person>[] { p => throw new InvalidOperationException("Intentional failure"), p =>
+            {
+                received.Enqueue(p.Name);
+                if (received.Count == 2) tcs.TrySetResult();
+            } },
             null, null, null, 4096, Wait, NullPersonLogger);
         await adapter.StartAsync();
-        await Task.WhenAny(tcs.Task, Task.Delay(5000));
-        received.ShouldNotBeNull(); received!.Name.ShouldBe("Good1");
+        await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        received.ToArray().ShouldBe(new[] { "Good1", "Good2" });
         await adapter.DisposeAsync();
     }
 
@@ -268,6 +386,43 @@ public class LiveQueryTests
         await adapter.StopAsync(); // idempotent
     }
 
+    [Test]
+    public async Task StopAsync_cancels_an_idle_source_without_caller_cancellation()
+    {
+        using var lifetime = new CancellationTokenSource();
+        var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adapter = new SurrealAeroDBLiveQuery<Person>(
+            IdleResponses(), null, null, null, null, 4096, Wait, NullPersonLogger);
+        await adapter.StartAsync(lifetime.Token);
+        var consumer = Task.Run(async () =>
+        {
+            await foreach (var change in adapter.Changes())
+                if (change.Action == AeroDBLiveAction.Open) opened.TrySetResult();
+        });
+
+        try
+        {
+            await opened.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await adapter.StopAsync().WaitAsync(TimeSpan.FromSeconds(2));
+            await consumer.WaitAsync(TimeSpan.FromSeconds(2));
+            lifetime.IsCancellationRequested.ShouldBeFalse();
+            await adapter.StopAsync();
+        }
+        finally
+        {
+            lifetime.Cancel();
+            await adapter.DisposeAsync();
+            await consumer;
+        }
+
+        static async IAsyncEnumerable<SurrealDbLiveQueryResponse> IdleResponses(
+            [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            yield return CreateOpen();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        }
+    }
+
     // ─────────────────────────────────────────────────────────────
     //  FLUENT BUILDER TESTS
     // ─────────────────────────────────────────────────────────────
@@ -276,41 +431,41 @@ public class LiveQueryTests
     public async Task Live_Where_AgeGt18_constructs_correct_live_sql()
     {
         var qs = CreateSession(out var session);
-        session.LiveRawQuery<Person>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult<SurrealDbLiveQuery<Person>>(default!));
+        session.LiveRawQuery<LiveQueryRow>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<SurrealDbLiveQuery<LiveQueryRow>>(default!));
         await using var sub = await qs.Live<Person>().Where(x => x.Age > 18).SubscribeAsync();
-        await session.Received(1).LiveRawQuery<Person>(Arg.Is<string>(s => s.Contains("LIVE SELECT * FROM `person`") && s.Contains("age > 18")), null, Arg.Any<CancellationToken>());
+        await session.Received(1).LiveRawQuery<LiveQueryRow>(Arg.Is<string>(s => s.Contains("LIVE SELECT * FROM `person`") && s.Contains("age > 18")), null, Arg.Any<CancellationToken>());
     }
 
     [Test]
     public async Task Live_no_where_uses_live_table_not_raw_query()
     {
         var qs = CreateSession(out var session);
-        session.LiveTable<Person>(Arg.Any<string>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult<SurrealDbLiveQuery<Person>>(default!));
+        session.LiveTable<LiveQueryRow>(Arg.Any<string>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<SurrealDbLiveQuery<LiveQueryRow>>(default!));
         await using var sub = await qs.Live<Person>().SubscribeAsync();
-        await session.Received(1).LiveTable<Person>("person", false, Arg.Any<CancellationToken>());
-        await session.DidNotReceive().LiveRawQuery<Person>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>());
+        await session.Received(1).LiveTable<LiveQueryRow>("person", false, Arg.Any<CancellationToken>());
+        await session.DidNotReceive().LiveRawQuery<LiveQueryRow>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>());
     }
 
     [Test]
     public async Task Live_multiple_where_clauses_are_and_combined()
     {
         var qs = CreateSession(out var session);
-        session.LiveRawQuery<Person>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult<SurrealDbLiveQuery<Person>>(default!));
+        session.LiveRawQuery<LiveQueryRow>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<SurrealDbLiveQuery<LiveQueryRow>>(default!));
         await using var sub = await qs.Live<Person>().Where(x => x.Age > 18).Where(x => x.Name != null).SubscribeAsync();
-        await session.Received(1).LiveRawQuery<Person>(Arg.Is<string>(s => s.Contains("age > 18") && s.Contains("AND") && s.Contains("name")), null, Arg.Any<CancellationToken>());
+        await session.Received(1).LiveRawQuery<LiveQueryRow>(Arg.Is<string>(s => s.Contains("age > 18") && s.Contains("AND") && s.Contains("name")), null, Arg.Any<CancellationToken>());
     }
 
     [Test]
     public async Task Live_Where_with_equals_constructs_correct_sql()
     {
         var qs = CreateSession(out var session);
-        session.LiveRawQuery<Person>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult<SurrealDbLiveQuery<Person>>(default!));
+        session.LiveRawQuery<LiveQueryRow>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<SurrealDbLiveQuery<LiveQueryRow>>(default!));
         await using var sub = await qs.Live<Person>().Where(x => x.Name == "Alice").SubscribeAsync();
-        await session.Received(1).LiveRawQuery<Person>(Arg.Is<string>(s => s.Contains("WHERE") && s.Contains("name")), null, Arg.Any<CancellationToken>());
+        await session.Received(1).LiveRawQuery<LiveQueryRow>(Arg.Is<string>(s => s.Contains("WHERE") && s.Contains("name")), null, Arg.Any<CancellationToken>());
     }
 
     [Test]
@@ -318,10 +473,10 @@ public class LiveQueryTests
     {
         var qs = CreateSession(out var session);
         var parameters = new Dictionary<string, object?> { ["min"] = 18 };
-        session.LiveRawQuery<Person>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult<SurrealDbLiveQuery<Person>>(default!));
+        session.LiveRawQuery<LiveQueryRow>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<SurrealDbLiveQuery<LiveQueryRow>>(default!));
         await using var sub = await qs.LiveRawQuery<Person>("LIVE SELECT * FROM person WHERE age > $min", parameters);
-        await session.Received(1).LiveRawQuery<Person>("LIVE SELECT * FROM person WHERE age > $min", parameters, Arg.Any<CancellationToken>());
+        await session.Received(1).LiveRawQuery<LiveQueryRow>("LIVE SELECT * FROM person WHERE age > $min", parameters, Arg.Any<CancellationToken>());
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -332,51 +487,51 @@ public class LiveQueryTests
     public async Task TranslateCondition_null_equality_emits_NONE()
     {
         var qs = CreateSession(out var session);
-        session.LiveRawQuery<Person>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult<SurrealDbLiveQuery<Person>>(default!));
+        session.LiveRawQuery<LiveQueryRow>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<SurrealDbLiveQuery<LiveQueryRow>>(default!));
         await using var sub = await qs.Live<Person>().Where(x => x.Name == null).SubscribeAsync();
-        await session.Received(1).LiveRawQuery<Person>(Arg.Is<string>(s => s.Contains("name") && s.Contains("NONE")), null, Arg.Any<CancellationToken>());
+        await session.Received(1).LiveRawQuery<LiveQueryRow>(Arg.Is<string>(s => s.Contains("name") && s.Contains("NONE")), null, Arg.Any<CancellationToken>());
     }
 
     [Test]
     public async Task TranslateCondition_not_null_emits_NONE()
     {
         var qs = CreateSession(out var session);
-        session.LiveRawQuery<Person>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult<SurrealDbLiveQuery<Person>>(default!));
+        session.LiveRawQuery<LiveQueryRow>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<SurrealDbLiveQuery<LiveQueryRow>>(default!));
         await using var sub = await qs.Live<Person>().Where(x => x.Name != null).SubscribeAsync();
-        await session.Received(1).LiveRawQuery<Person>(Arg.Is<string>(s => s.Contains("name") && s.Contains("NONE") && s.Contains("!=")), null, Arg.Any<CancellationToken>());
+        await session.Received(1).LiveRawQuery<LiveQueryRow>(Arg.Is<string>(s => s.Contains("name") && s.Contains("NONE") && s.Contains("!=")), null, Arg.Any<CancellationToken>());
     }
 
     [Test]
     public async Task TranslateCondition_enum_equality_emits_string_name()
     {
         var qs = CreateSession(out var session);
-        session.LiveRawQuery<EnumTestDoc>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult<SurrealDbLiveQuery<EnumTestDoc>>(default!));
+        session.LiveRawQuery<LiveQueryRow>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<SurrealDbLiveQuery<LiveQueryRow>>(default!));
         // Use a captured variable to prevent C# compiler from inlining the enum as an integer constant
         var status = TestStatus.Published;
         await using var sub = await qs.Live<EnumTestDoc>().Where(x => x.Status == status).SubscribeAsync();
-        await session.Received(1).LiveRawQuery<EnumTestDoc>(Arg.Is<string>(s => s.Contains("'Published'") && s.Contains("status")), null, Arg.Any<CancellationToken>());
+        await session.Received(1).LiveRawQuery<LiveQueryRow>(Arg.Is<string>(s => s.Contains("'Published'") && s.Contains("status")), null, Arg.Any<CancellationToken>());
     }
 
     [Test]
     public async Task TranslateCondition_list_contains_emits_inside()
     {
         var qs = CreateSession(out var session);
-        session.LiveRawQuery<Person>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult<SurrealDbLiveQuery<Person>>(default!));
+        session.LiveRawQuery<LiveQueryRow>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<SurrealDbLiveQuery<LiveQueryRow>>(default!));
         var ids = new List<int> { 1, 2, 3 };
         await using var sub = await qs.Live<Person>().Where(x => ids.Contains(x.Age)).SubscribeAsync();
-        await session.Received(1).LiveRawQuery<Person>(Arg.Is<string>(s => s.Contains("INSIDE") && s.Contains("[1, 2, 3]")), null, Arg.Any<CancellationToken>());
+        await session.Received(1).LiveRawQuery<LiveQueryRow>(Arg.Is<string>(s => s.Contains("INSIDE") && s.Contains("[1, 2, 3]")), null, Arg.Any<CancellationToken>());
     }
 
     [Test]
     public async Task TranslateCondition_empty_list_skips_inside()
     {
         var qs = CreateSession(out var session);
-        session.LiveRawQuery<Person>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult<SurrealDbLiveQuery<Person>>(default!));
+        session.LiveRawQuery<LiveQueryRow>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<SurrealDbLiveQuery<LiveQueryRow>>(default!));
         await using var sub = await qs.Live<Person>().Where(x => new List<int>().Contains(x.Age)).SubscribeAsync();
     }
 
@@ -388,8 +543,8 @@ public class LiveQueryTests
     public async Task Live_returns_IAeroDBLiveQuery()
     {
         var qs = CreateSession(out var session);
-        session.LiveTable<Person>(Arg.Any<string>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult<SurrealDbLiveQuery<Person>>(default!));
+        session.LiveTable<LiveQueryRow>(Arg.Any<string>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<SurrealDbLiveQuery<LiveQueryRow>>(default!));
         var result = await qs.Live<Person>().SubscribeAsync();
         result.ShouldNotBeNull();
         result.ShouldBeAssignableTo<IAeroDBLiveQuery<Person>>();
@@ -399,8 +554,8 @@ public class LiveQueryTests
     public async Task LiveRawQuery_returns_IAeroDBLiveQuery()
     {
         var qs = CreateSession(out var session);
-        session.LiveRawQuery<Person>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult<SurrealDbLiveQuery<Person>>(default!));
+        session.LiveRawQuery<LiveQueryRow>(Arg.Any<string>(), Arg.Any<IReadOnlyDictionary<string, object?>?>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<SurrealDbLiveQuery<LiveQueryRow>>(default!));
         var result = await qs.LiveRawQuery<Person>("LIVE SELECT * FROM person");
         result.ShouldNotBeNull();
         result.ShouldBeAssignableTo<IAeroDBLiveQuery<Person>>();
@@ -426,8 +581,8 @@ public class LiveQueryTests
     public async Task IAeroDBLiveQuery_has_Reader_property()
     {
         var qs = CreateSession(out var session);
-        session.LiveTable<Person>(Arg.Any<string>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult<SurrealDbLiveQuery<Person>>(default!));
+        session.LiveTable<LiveQueryRow>(Arg.Any<string>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<SurrealDbLiveQuery<LiveQueryRow>>(default!));
         await using var query = await qs.Live<Person>().SubscribeAsync();
         var reader = query.Reader;
         _ = reader;

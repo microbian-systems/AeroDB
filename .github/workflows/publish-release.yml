@@ -1,43 +1,49 @@
-name: Publish to NuGet (Release)
+name: NuGet Release
 
 on:
   push:
-    tags: [ 'v*' ]
+    tags: ['v*']
 
-permissions:
-  id-token: write
-  contents: write
+concurrency:
+  group: nuget-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   pack-and-publish:
+    if: github.event.created && !github.event.deleted
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: recursive
-
+          fetch-depth: 0
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.x'
-
-      - name: Extract version from tag
-        id: version
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
-
-      - name: Pack stable packages
-        run: pwsh build/nuget-pack.ps1 -Stable -VersionPrefix "${{ steps.version.outputs.VERSION }}"
-
+          dotnet-version: '11.0.x'
+          global-json-file: global.json
+      - name: Validate tag and pack a commit from main
+        shell: pwsh
+        run: |
+          $version = ./build/Get-ReleaseVersion.ps1 -Tag $env:GITHUB_REF_NAME
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Only commits on main can be published.' }
+          if (!$version.VersionSuffix) { $version.Stable = $true }
+          ./build/nuget-pack.ps1 @version
       - name: NuGet login (OIDC)
         uses: NuGet/login@v1
         id: login
         with:
           user: ${{ vars.NUGET_USER }}
-
-      - name: Push to NuGet
-        run: pwsh build/nuget-publish.ps1 -ApiKey "${{ steps.login.outputs.NUGET_API_KEY }}"
-
+      - name: Push to NuGet.org
+        shell: pwsh
+        run: ./build/nuget-publish.ps1
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true

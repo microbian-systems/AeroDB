@@ -240,7 +240,7 @@ public class AsyncQueryExtensionsTests
     [Test]
     public async Task SurrealDb_SingleOrDefaultAsync_no_match_returns_null()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o => o.Schema.For<Person>());
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         var person = await session.Query<Person>()
@@ -283,7 +283,7 @@ public class AsyncQueryExtensionsTests
     [Test]
     public async Task SurrealDb_AnyAsync_returns_false()
     {
-        await using var store = await TestHarness.CreateStoreAsync();
+        await using var store = await TestHarness.CreateStoreAsync(o => o.Schema.For<Person>());
         await using var session = await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None });
 
         var any = await session.Query<Person>().AnyAsync();

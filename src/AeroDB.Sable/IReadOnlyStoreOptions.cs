@@ -9,6 +9,7 @@ public interface IReadOnlyStoreOptions
     string? Username { get; }
     string? Password { get; }
     string? Token { get; }
+    SystemAuthenticationScope SystemAuthenticationScope { get; }
     TenancyStyle TenancyStyle { get; }
     string? DefaultTenantId { get; }
     DocumentTracking Tracking { get; }
