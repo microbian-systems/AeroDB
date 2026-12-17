@@ -30,12 +30,15 @@ dotnet restore .\AeroCMS\AeroDB\tests\AeroDB.PackageConsumer.Tests\AeroDB.Packag
   --configfile (Join-Path $packageOutput 'NuGet.config') `
   --force-evaluate
 dotnet build .\AeroCMS\AeroDB\tests\AeroDB.PackageConsumer.Tests\AeroDB.PackageConsumer.Tests.csproj --no-restore
-dotnet exec .\AeroCMS\AeroDB\tests\AeroDB.PackageConsumer.Tests\bin\Debug\net10.0\AeroDB.PackageConsumer.Tests.dll `
-  --treenode-filter "/*/*/NuGetOnlyGeneratedMaterializationTests/*" `
-  --maximum-parallel-tests 1 `
-  --timeout 1m `
-  --no-progress `
-  --disable-logo
+$package = Get-ChildItem $packageOutput -Filter 'AeroDB.Sable.*.nupkg' |
+  Where-Object Name -NotMatch '(symbols|snupkg)' |
+  Select-Object -Single
+$packageVersion = $package.BaseName.Substring('AeroDB.Sable.'.Length)
+
+dotnet run .\AeroCMS\AeroDB\tests\AeroDB.PackageConsumer.Tests\AeroDB.PackageConsumer.Tests.csproj `
+  --no-restore `
+  "-p:SableTestPackageVersion=$packageVersion" `
+  -- --reflection
 ```
 
 The isolated `NUGET_PACKAGES` location prevents a previously restored package
@@ -52,3 +55,11 @@ restored afterward; do not persist that environment change.
 Do not override `PackageVersion` globally for this pack: it also changes the
 driver ProjectReference dependency versions in the generated nuspec. Isolated
 package caches plus explicit source mapping enforce the local artifact instead.
+
+The repository coordinator runs the same package-only verification with
+`./build/test-all.ps1 -PackageConsumerOnly`. In its normal mode it builds and
+packs Release Sable; with `-NoBuild` it packs the verified prebuilt output. It
+then restores the consumer from a temporary local feed and removes that feed
+after the test. The regular `test-all.ps1 -NoBuild` run invokes this step after
+its source-based suites because the consumer is deliberately absent from the
+solution build.

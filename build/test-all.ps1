@@ -3,6 +3,7 @@ param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
     [switch]$NoBuild,
+    [switch]$PackageConsumerOnly,
     [string]$ResultsDirectory
 )
 
@@ -17,9 +18,134 @@ New-Item -ItemType Directory -Path $ResultsDirectory -Force | Out-Null
 $runResults = Join-Path $ResultsDirectory ([Guid]::NewGuid().ToString('N'))
 
 $projects = @(Get-ChildItem (Join-Path $repositoryRoot 'tests') -Recurse -File |
+    Where-Object { $_.FullName -notlike '*AeroDB.PackageConsumer.Tests*' } |
     Where-Object { $_.Extension -in '.csproj', '.fsproj' } |
     Sort-Object FullName)
 if ($projects.Count -eq 0) { throw 'No AeroDB test projects found.' }
+
+function Remove-IsolatedPackageRoot {
+    param(
+        [Parameter(Mandatory)] [string] $Path
+    )
+
+    $temporaryDirectory = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    if (-not $fullPath.StartsWith($temporaryDirectory, [StringComparison]::OrdinalIgnoreCase) -or
+        [IO.Path]::GetFileName($fullPath) -notmatch '^aerodb-package-consumer-[0-9a-f]{32}$') {
+        throw "Refusing to delete a package-test path outside the validated temporary root: '$fullPath'."
+    }
+
+    for ($attempt = 1; $attempt -le 10; $attempt++) {
+        try {
+            Remove-Item -LiteralPath $fullPath -Recurse -Force -ErrorAction Stop
+            return
+        }
+        catch {
+            if ($attempt -eq 10) { throw }
+            Start-Sleep -Seconds 1
+        }
+    }
+}
+
+function Get-SuiteResult {
+    param(
+        [Parameter(Mandatory)] [string] $SuiteName,
+        [Parameter(Mandatory)] [string] $SuiteResults,
+        [Parameter(Mandatory)] [int] $ExitCode
+    )
+
+    $report = Get-ChildItem $SuiteResults -Filter '*.trx' |
+        Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+    $passed = $failed = $skipped = 0
+    if ($report) {
+        [xml]$xml = Get-Content -LiteralPath $report.FullName -Raw
+        $counters = $xml.TestRun.ResultSummary.Counters
+        $passed = [int]$counters.passed
+        $failed = [int]$counters.failed + [int]$counters.error + [int]$counters.timeout + [int]$counters.aborted
+        $skipped = [int]$counters.notExecuted + [int]$counters.notRunnable
+        if ([int]$counters.executed -eq 0 -or $failed -gt 0) { $ExitCode = 1 }
+    }
+    else {
+        Write-Warning "$SuiteName produced no TRX report; discovery, package, restore, build or runtime may have failed."
+        $ExitCode = 1
+    }
+
+    [pscustomobject]@{
+        Passed = $passed
+        Failed = $failed
+        Skipped = $skipped
+        ExitCode = $ExitCode
+    }
+}
+
+function Invoke-PackageConsumerSuite {
+    param(
+        [Parameter(Mandatory)] [string] $SuiteResults
+    )
+
+    $packageProject = Join-Path $repositoryRoot 'src/AeroDB.Sable/AeroDB.Sable.csproj'
+    $consumerProject = Join-Path $repositoryRoot 'tests/AeroDB.PackageConsumer.Tests/AeroDB.PackageConsumer.Tests.csproj'
+    $fixtureConfig = Join-Path $repositoryRoot 'tests/AeroDB.PackageConsumer.Tests/NuGet.fixture.config'
+    $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('aerodb-package-consumer-' + [Guid]::NewGuid().ToString('N'))
+    $feed = Join-Path $temporaryRoot 'feed'
+    $isolatedPackages = Join-Path $temporaryRoot 'packages'
+    $configurationFile = Join-Path $feed 'NuGet.config'
+    $previousPackages = $env:NUGET_PACKAGES
+    $exitCode = 1
+
+    try {
+        New-Item -ItemType Directory -Force -Path $feed, $isolatedPackages | Out-Null
+        Copy-Item -LiteralPath $fixtureConfig -Destination $configurationFile
+
+        $packArguments = @('pack', $packageProject, '--configuration', $Configuration, "-p:PackageOutputPath=$feed")
+        if ($NoBuild) {
+            $packArguments += '--no-restore', '--no-build'
+        }
+        & dotnet @packArguments | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+            $exitCode = $LASTEXITCODE
+        }
+        else {
+            $package = @(Get-ChildItem -LiteralPath $feed -Filter 'AeroDB.Sable.*.nupkg' |
+                Where-Object { $_.Name -notlike '*.symbols.nupkg' -and $_.Name -notlike '*.snupkg' })
+            if ($package.Count -ne 1) {
+                throw "Expected exactly one AeroDB.Sable package in '$feed', found $($package.Count)."
+            }
+
+            $packageVersion = $package[0].BaseName.Substring('AeroDB.Sable.'.Length)
+            $env:NUGET_PACKAGES = $isolatedPackages
+            & dotnet restore $consumerProject --configfile $configurationFile --force-evaluate `
+                "-p:SableTestPackageVersion=$packageVersion" | Out-Host
+            if ($LASTEXITCODE -ne 0) {
+                $exitCode = $LASTEXITCODE
+            }
+            else {
+                & dotnet run --project $consumerProject --configuration $Configuration --no-restore `
+                    "-p:SableTestPackageVersion=$packageVersion" -- `
+                    --reflection --report-trx --results-directory $SuiteResults | Out-Host
+                $exitCode = $LASTEXITCODE
+            }
+        }
+    }
+    finally {
+        $env:NUGET_PACKAGES = $previousPackages
+        if (Test-Path -LiteralPath $temporaryRoot) {
+            Remove-IsolatedPackageRoot -Path $temporaryRoot
+        }
+    }
+
+    [pscustomobject]@{ ExitCode = $exitCode }
+}
+
+if ($PackageConsumerOnly) {
+    $suiteName = 'AeroDB.PackageConsumer.Tests'
+    $suiteResults = Join-Path $runResults $suiteName
+    New-Item -ItemType Directory -Path $suiteResults -Force | Out-Null
+    Write-Host "Running $suiteName from a freshly packed, isolated local feed"
+    $result = Invoke-PackageConsumerSuite -SuiteResults $suiteResults
+    $summaryResult = Get-SuiteResult -SuiteName $suiteName -SuiteResults $suiteResults -ExitCode ([int]$result.ExitCode)
+    exit [int]$summaryResult.ExitCode
+}
 
 $summary = [Collections.Generic.List[string]]::new()
 $summary.Add('| Suite | Passed | Failed | Skipped | Exit code |')
@@ -36,27 +162,31 @@ foreach ($project in $projects) {
     & dotnet @arguments
     $suiteExitCode = $LASTEXITCODE
 
-    $report = Get-ChildItem $suiteResults -Filter '*.trx' |
-        Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
-    $passed = $failed = $skipped = 0
-    if ($report) {
-        [xml]$xml = Get-Content -LiteralPath $report.FullName -Raw
-        $counters = $xml.TestRun.ResultSummary.Counters
-        $passed = [int]$counters.passed
-        $failed = [int]$counters.failed + [int]$counters.error + [int]$counters.timeout + [int]$counters.aborted
-        $skipped = [int]$counters.notExecuted + [int]$counters.notRunnable
-        if ([int]$counters.executed -eq 0 -or $failed -gt 0) { $suiteExitCode = 1 }
-    }
-    else {
-        Write-Warning "$suiteName produced no TRX report; discovery/build/runtime may have failed."
-        $suiteExitCode = 1
-    }
+    $suiteResult = Get-SuiteResult -SuiteName $suiteName -SuiteResults $suiteResults -ExitCode $suiteExitCode
+    $passed = $suiteResult.Passed
+    $failed = $suiteResult.Failed
+    $skipped = $suiteResult.Skipped
+    $suiteExitCode = $suiteResult.ExitCode
     if ($suiteExitCode -ne 0) { $failedSuites++ }
     $summary.Add("| $suiteName | $passed | $failed | $skipped | $suiteExitCode |")
 }
 
+$suiteName = 'AeroDB.PackageConsumer.Tests'
+$suiteResults = Join-Path $runResults $suiteName
+New-Item -ItemType Directory -Path $suiteResults -Force | Out-Null
+Write-Host "Running $suiteName from a freshly packed, isolated local feed"
+$packageConsumerResult = Invoke-PackageConsumerSuite -SuiteResults $suiteResults
+$suiteExitCode = [int]$packageConsumerResult.ExitCode
+$suiteResult = Get-SuiteResult -SuiteName $suiteName -SuiteResults $suiteResults -ExitCode $suiteExitCode
+$passed = $suiteResult.Passed
+$failed = $suiteResult.Failed
+$skipped = $suiteResult.Skipped
+$suiteExitCode = $suiteResult.ExitCode
+if ($suiteExitCode -ne 0) { $failedSuites++ }
+$summary.Add("| $suiteName | $passed | $failed | $skipped | $suiteExitCode |")
+
 $summary.Add('')
-$summary.Add("$($projects.Count) suites attempted; $failedSuites failed. Skips are reported explicitly, not counted as passes.")
+$summary.Add("$($projects.Count + 1) suites attempted; $failedSuites failed. Skips are reported explicitly, not counted as passes.")
 $summaryText = $summary -join [Environment]::NewLine
 Write-Host $summaryText
 $summaryPath = Join-Path $ResultsDirectory 'test-suite-summary.md'
