@@ -9,7 +9,7 @@ namespace AeroDB.Sable.LiveQuery;
 internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : class
 {
     private readonly Channel<AeroDBLiveChange<T>> _channel;
-    private readonly SurrealDbLiveQuery<Dictionary<string, object?>>? _sdkLive;
+    private readonly SurrealDbLiveQuery<LiveQueryRow>? _sdkLive;
     private readonly IAsyncEnumerable<SurrealDbLiveQueryResponse>? _testSource;
     private readonly IReadOnlyList<Action<T>>? _onCreated;
     private readonly IReadOnlyList<Action<T>>? _onUpdated;
@@ -30,7 +30,7 @@ internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : 
     /// Production constructor: wraps a real <see cref="SurrealDbLiveQuery{T}"/> from the SDK.
     /// </summary>
     internal SurrealAeroDBLiveQuery(
-        SurrealDbLiveQuery<Dictionary<string, object?>> sdkLive,
+        SurrealDbLiveQuery<LiveQueryRow> sdkLive,
         IReadOnlyList<Action<T>>? onCreated,
         IReadOnlyList<Action<T>>? onUpdated,
         IReadOnlyList<Action<T>>? onDeleted,
@@ -374,20 +374,20 @@ internal sealed class SurrealAeroDBLiveQuery<T> : IAeroDBLiveQuery<T> where T : 
             SurrealDbLiveQueryCreateResponse<T> c
                 => new AeroDBLiveChange<T>(AeroDBLiveAction.Created, ExtractId(c.Result, GetIdentityProperty()), c.Result),
 
-            SurrealDbLiveQueryCreateResponse<Dictionary<string, object?>> c
-                => Materialize(AeroDBLiveAction.Created, c.Result),
+            SurrealDbLiveQueryCreateResponse<LiveQueryRow> c
+                => Materialize(AeroDBLiveAction.Created, c.Result.Fields),
 
             SurrealDbLiveQueryUpdateResponse<T> u
                 => new AeroDBLiveChange<T>(AeroDBLiveAction.Updated, ExtractId(u.Result, GetIdentityProperty()), u.Result),
 
-            SurrealDbLiveQueryUpdateResponse<Dictionary<string, object?>> u
-                => Materialize(AeroDBLiveAction.Updated, u.Result),
+            SurrealDbLiveQueryUpdateResponse<LiveQueryRow> u
+                => Materialize(AeroDBLiveAction.Updated, u.Result.Fields),
 
             SurrealDbLiveQueryDeleteResponse<T> d
                 => new AeroDBLiveChange<T>(AeroDBLiveAction.Deleted, ExtractId(d.Result, GetIdentityProperty()), d.Result),
 
-            SurrealDbLiveQueryDeleteResponse<Dictionary<string, object?>> d
-                => Materialize(AeroDBLiveAction.Deleted, d.Result),
+            SurrealDbLiveQueryDeleteResponse<LiveQueryRow> d
+                => Materialize(AeroDBLiveAction.Deleted, d.Result.Fields),
 
             SurrealDbLiveQueryCloseResponse close
                 => new AeroDBLiveChange<T>(AeroDBLiveAction.Closed, null, default, close.Reason),

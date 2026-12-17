@@ -205,7 +205,7 @@ internal static class CborResultReader
         return single is null ? [] : [single];
     }
 
-    private static Dictionary<string, object?>? ReadCborMapIntoDictionary(ref CborReader reader)
+    internal static Dictionary<string, object?>? ReadCborMapIntoDictionary(ref CborReader reader)
     {
         if (reader.GetCurrentDataItemType() == CborDataItemType.Null)
         {

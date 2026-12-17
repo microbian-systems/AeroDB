@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AeroDB.Sable.LiveQuery;
 using Dahomey.Cbor;
 using SurrealDb.Net.Internals.Cbor;
 using SurrealDb.Net;
@@ -15,6 +16,10 @@ internal static class AeroDBCborOptions
     public static void Configure(CborOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
+
+        options.Registry.ConverterRegistry.RegisterConverter(
+            typeof(LiveQueryRow),
+            new LiveQueryRowConverter());
 
         options.Registry.ConverterRegistry.RegisterConverter(
             typeof(DateTimeOffset),
