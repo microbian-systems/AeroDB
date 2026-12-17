@@ -302,7 +302,10 @@ public class ReactiveIntegrationTests
 
             final.ShouldNotBeNull();
             final.Keys.ShouldContain(key => final[key].Name == "Alice");
-            final[alice.Id!.ToString()!].Age.ShouldBe(30);
+            // RecordId.ToString() returns the SDK type name, not the record key.
+            var aliceId = alice.Id.ShouldNotBeNull();
+            aliceId.TryDeserializeId<string>(out var key).ShouldBeTrue();
+            final[$"{aliceId.Table}:{key}"].Age.ShouldBe(30);
             final.Keys.ShouldNotContain(key => final[key].Name == "Bob");
         }
         finally

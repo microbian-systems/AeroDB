@@ -107,9 +107,28 @@ public class ReactiveExtensionsTests
             source.ScanRecords(new Dictionary<string, Person>()));
 
         results.Count.ShouldBe(3);
+        results[0].Count.ShouldBe(1);
+        results[0]["alice"].Name.ShouldBe("Alice");
+        results[1].Count.ShouldBe(2);
+        results[1]["alice"].Name.ShouldBe("Alice");
         var final = results[^1];
         final.Values.ShouldContain(p => p.Name == "Bob");
         final.Values.ShouldNotContain(p => p.Name == "Alice");
+    }
+
+    [Test]
+    public async Task ScanRecords_isolates_subscriptions_and_preserves_the_seed_comparer()
+    {
+        var seed = new Dictionary<string, Person>(StringComparer.OrdinalIgnoreCase);
+        var alice = new Person { Id = RecordId.From("person", "alice"), Name = "Alice" };
+        var scan = new[] { CreateOpen(), CreateCreated(alice) }.ToObservable().ScanRecords(seed);
+        var first = await ToListAsync(scan);
+        first[1]["ALICE"].Name.ShouldBe("Alice");
+        first[1].Clear();
+        var second = await ToListAsync(scan);
+        second[0].ShouldBeEmpty();
+        second[1]["alice"].ShouldBeSameAs(alice);
+        seed.ShouldBeEmpty();
     }
 
     // ── LINQ Filter Tests (pure Rx) ────────────────────────────
