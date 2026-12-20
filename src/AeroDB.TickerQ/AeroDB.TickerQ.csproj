@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Experimental TickerQ persistence provider for Sable and SurrealDB</Description>
+    <IsPackable>false</IsPackable>
+    <WarningsAsErrors>$(WarningsAsErrors);SYSLIB1030;SYSLIB1038</WarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../AeroDB.Sable/AeroDB.Sable.csproj" />
+    <ProjectReference Include="../AeroDB.SourceGenerators/AeroDB.SourceGenerators.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <PackageReference Include="TickerQ.Utilities" />
+    <PackageReference Include="FluentValidation" />
+  </ItemGroup>
+</Project>

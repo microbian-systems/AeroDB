@@ -1,8 +1,9 @@
 # AeroDB.TickerQ
 
-**Proposed optional provider for stock TickerQ over Sable and SurrealDB.**
-The intended project and package name is `AeroDB.TickerQ`. No provider has
-been implemented or enabled. The first milestone is a compatibility proof.
+**Experimental persistence provider for stock TickerQ over Sable and SurrealDB.**
+The [library](../../src/AeroDB.TickerQ/AeroDB.TickerQ.csproj) supports independent
+time jobs and runtime cron definitions. It is excluded from packaging.
+No application has switched its scheduler.
 
 ## Package boundary
 
@@ -42,14 +43,74 @@ terminal-state projection keeps request bytes outside the JSON mapping.
 Persist the partition independently. Verify it against the fixed store and
 bind the trusted partition to the restored entity before returning it.
 Never accept the deserializer's default as authorization. Test mismatched
-partitions with identical job IDs when implementing the store.
+partitions with identical job IDs whenever changing the store.
 
-Run from the AeroDB repository root with `dotnet run -c Release --project tests/AeroDB.TickerQ.Tests`.
-The tests use synthetic records in process. Scheduler startup, dispatch,
-Sable persistence, crash recovery and throughput remain unverified.
-Measure allocations and throughput before choosing this mapping for hot paths.
-If the public API cannot reproduce the required state, document the gap
-and retain the existing clock. Avoid a fork or private-access workaround.
+## Hosting and recovery
+
+Set the Sable namespace and database from trusted host configuration.
+Call `TickerSchema.Configure(options)` before initializing the store.
+Use a separate store for each tenant boundary. The application namespace
+separates scheduler rows within the store. It does not grant tenant access.
+
+```csharp
+services.AddTickerQ(options =>
+{
+    options.UseApplicationNamespace("billing")
+        .UseReconciliationEpoch(1)
+        .UseLicense(certificatePath)
+        .IgnoreSeedDefinedCronTickers();
+});
+services.UseSableTickerStore(initializedStore);
+// Register functions with MapTicker before building the host.
+// Call host.UseTickerQ() before starting the host.
+```
+
+The host owns store disposal. Increase the explicit epoch for changed
+startup inputs. Reconciliation validates singleton roots before activation.
+The job table stores indexed due times, lease expiries and unique schedule
+slots. Request bytes are stored independently of the serialized metadata.
+The epoch table holds the generation and checkpoint. Writes check the
+activation generation in the same transaction as the job update.
+Acquisition and lease transitions retry confirmed write conflicts with
+fresh reads. An unknown commit outcome propagates to the caller.
+
+Workers check the owner, acquisition token and expiry. An expired queued
+job returns to idle. Running jobs follow the stale policy and restart
+budget. Use unique execution owner IDs and synchronized UTC clocks.
+Recovery can repeat an external action after a crash. Keep receipts and
+outbox semantics in the consuming workflow.
+
+## Reproducing the tests
+
+From AeroDB, set `AERODB_TICKERQ_LICENSE` to the path of a local offline
+certificate for the stock host test. Keep the certificate out of Git.
+Run `dotnet run -c Release --project tests/AeroDB.TickerQ.Tests`. The
+server test is opt-in and skips during the ordinary embedded run.
+
+With explicit approval for two temporary tables in the existing Docker
+pilot probe, run the following from PowerShell after building Release.
+
+```powershell
+./tests/AeroDB.TickerQ.Tests/verify-pilot.ps1 -UsePilotProbe -LicensePath $env:AERODB_TICKERQ_LICENSE
+```
+
+The script checks the existing namespace, database and marker table,
+then uses a random table prefix. It exercises two independent connections,
+stops its seed process while a synthetic lease is held, advances the test
+clock and explicitly invokes recovery in a new process. A real TickerQ
+host dispatches a separate persisted timer. Another host restart verifies
+the completed timer stays terminal. The script removes only its two
+tables and verifies the original inventory in a `finally` block.
+
+## Limits of the prototype
+
+The epoch fence can cause contention between unrelated writes within a
+partition. Dashboard predicates and pagination materialize one category
+in memory. Ten paired claims are a correctness check. Sustained throughput,
+large backlogs and clock skew still need production-scale qualification.
+Do not enable the provider for chains, automatic epochs, declarative seeds,
+result publication, cron catch-up, cluster administration, retention,
+execution log tails or schedule policies.
 
 ## Implementation and verification order
 

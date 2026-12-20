@@ -9,6 +9,10 @@
     <WarningsAsErrors>$(WarningsAsErrors);SYSLIB1038;SYSLIB1030</WarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../../src/AeroDB.TickerQ/AeroDB.TickerQ.csproj" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" />
+    <PackageReference Include="SurrealDb.Embedded.InMemory" />
+    <PackageReference Include="TickerQ" />
     <PackageReference Include="TickerQ.Utilities" />
     <PackageReference Include="TUnit" />
     <PackageReference Include="Shouldly" />
