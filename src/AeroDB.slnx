@@ -24,6 +24,7 @@
     <Project Path="../tests/AeroDB.Sable.FSharp.Tests/AeroDB.Sable.FSharp.Tests.fsproj" />
     <Project Path="../tests/AeroDB.Sable.Server.Tests/AeroDB.Sable.Server.Tests.csproj" />
     <Project Path="../tests/AeroDB.Tests/AeroDB.Tests.csproj" />
+    <Project Path="../tests/AeroDB.TickerQ.Tests/AeroDB.TickerQ.Tests.csproj" />
   </Folder>
   <Folder Name="/__Misc__/">
     <File Path="../.gitignore" />

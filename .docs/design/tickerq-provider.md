@@ -29,12 +29,25 @@ friend assembly access. External providers cannot directly set internal
 [time ticker fields](https://github.com/Arcenox-co/TickerQ/blob/46a85a06e509b5d757da05b76e116e8492594612/src/TickerQ.Utilities/Entities/TimeTickerEntity.cs)
 such as status and lock holder.
 
-An in-memory check with ordinary System.Text.Json deserialization populated
-status, lock holder, creation and update timestamps, lock time and retry
-count. This proves only that those fields can be read from synthetic JSON.
-Verify [source-generated JSON support](https://learn.microsoft.com/en-us/dotnet/standard/serialization/system-text-json/immutability#non-public-members-and-property-accessors)
-in an independent assembly with reflection fallback disabled. Measure
-allocations and throughput before choosing this mapping for hot paths.
+The [external consumer tests](../../tests/AeroDB.TickerQ.Tests/ExternalEntityTests.cs)
+exercise [source-generated JSON support](https://learn.microsoft.com/en-us/dotnet/standard/serialization/system-text-json/immutability#non-public-members-and-property-accessors)
+with reflection fallback disabled. All eight Release cases passed on .NET 11
+with TickerQ.Utilities 11.6.0. They cover internal job and base setters,
+terminal states, cron definitions and occurrences, all four public projection
+helpers, invalid acquisition tokens and a partition boundary. The typed
+terminal-state projection keeps request bytes outside the JSON mapping.
+
+**Partition warning.** Time jobs and cron definitions inherit a
+[JSON-ignored application namespace key](https://github.com/Arcenox-co/TickerQ/blob/46a85a06e509b5d757da05b76e116e8492594612/src/TickerQ.Utilities/Entities/BaseEntity/BaseTickerEntity.cs).
+Persist the partition independently. Verify it against the fixed store and
+bind the trusted partition to the restored entity before returning it.
+Never accept the deserializer's default as authorization. Test mismatched
+partitions with identical job IDs when implementing the store.
+
+Run from the AeroDB repository root with `dotnet run -c Release --project tests/AeroDB.TickerQ.Tests`.
+The tests use synthetic records in process. Scheduler startup, dispatch,
+Sable persistence, crash recovery and throughput remain unverified.
+Measure allocations and throughput before choosing this mapping for hot paths.
 If the public API cannot reproduce the required state, document the gap
 and retain the existing clock. Avoid a fork or private-access workaround.
 
