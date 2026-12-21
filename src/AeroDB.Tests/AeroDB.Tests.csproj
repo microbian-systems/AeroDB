@@ -11,8 +11,8 @@
     <PackageReference Include="SurrealDb.Embedded.InMemory" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="TUnit" VersionOverride="1.90.6" />
-    <PackageReference Include="Shouldly" VersionOverride="4.3.0" />
-    <PackageReference Include="Bogus" VersionOverride="35.6.5" />
+    <PackageReference Include="TUnit" />
+    <PackageReference Include="Shouldly" />
+    <PackageReference Include="Bogus" />
   </ItemGroup>
 </Project>

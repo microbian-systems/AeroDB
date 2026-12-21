@@ -1,0 +1,10 @@
+AeroDB.Sable
+AeroDB.Sable.FSharp
+AeroDB.Sable.Configuration
+AeroDB.AspNetIdentity
+AeroDB.EntityFrameworkCore
+AeroDB.ML
+AeroDB.Reactive
+AeroDB.SourceGenerators
+AeroDB.TickerQ
+AeroDB.WolverineFx

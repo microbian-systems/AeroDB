@@ -38,7 +38,7 @@
 
 param(
     [string]$VersionPrefix = "",
-    [string]$VersionSuffix = "alpha",
+    [string]$VersionSuffix,
     [switch]$Stable,
     [string]$OutputDir = "",
     [string]$Configuration = "Release"
@@ -52,6 +52,9 @@ Write-Host "Repo:     $RepoRoot" -ForegroundColor Gray
 Write-Host "Output:   $OutputDir" -ForegroundColor Gray
 Write-Host "Config:   $Configuration" -ForegroundColor Gray
 
+if (-not $Stable -and !$PSBoundParameters.ContainsKey('VersionSuffix')) {
+    $VersionSuffix = ([xml](Get-Content "$RepoRoot/src/Directory.Build.props" -Raw)).SelectSingleNode('/Project/PropertyGroup/VersionSuffix').InnerText
+}
 $versionArgs = @()
 if ($VersionPrefix) {
     Write-Host "Prefix:   $VersionPrefix (override from tag)" -ForegroundColor Green
@@ -69,26 +72,18 @@ if ($Stable) {
 
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
-$libProjects = @(
-    "$RepoRoot/src/AeroDB.Sable"
-    "$RepoRoot/src/AeroDB.Sable.FSharp"
-    "$RepoRoot/src/AeroDB.Sable.Configuration"
-    "$RepoRoot/src/AeroDB.AspNetIdentity"
-    "$RepoRoot/src/AeroDB.EntityFrameworkCore"
-    "$RepoRoot/src/AeroDB.ML"
-    "$RepoRoot/src/AeroDB.Reactive"
-    "$RepoRoot/src/AeroDB.SourceGenerators"
-    "$RepoRoot/src/AeroDB.TickerQ"
-    "$RepoRoot/src/AeroDB.WolverineFx"
-)
+$packageIds = @(Get-Content "$PSScriptRoot/release-packages.txt")
+if ($packageIds.Count -ne 10 -or $packageIds -cnotcontains 'AeroDB.TickerQ') {
+    throw 'Expected the ten reviewed packages including AeroDB.TickerQ.'
+}
+$libProjects = $packageIds | ForEach-Object { "$RepoRoot/src/$_" }
 
 $failed = @()
 
 foreach ($proj in $libProjects) {
     $projectFile = Get-ChildItem "$proj/*.*proj" | Select-Object -First 1 -ExpandProperty FullName
     if (-not $projectFile) {
-        Write-Host "WARN: Project not found, skipping: $proj" -ForegroundColor Yellow
-        continue
+        throw "Required project not found: $proj"
     }
 
     $projName = (Get-Item $projectFile).BaseName
