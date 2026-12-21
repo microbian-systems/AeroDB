@@ -187,6 +187,35 @@ public partial class ProviderTests
     }
 
     [Test]
+    public async Task ConcurrentCronSlotHasExactlyOneOwner()
+    {
+        await using var store = await Embedded();
+        await RaceCronSlot(store, store);
+    }
+
+    private static async Task RaceCronSlot(IDocumentStore first, IDocumentStore second)
+    {
+        var clock = new Clock();
+        var a = Node(first, clock, "first", "slot-race");
+        var b = Node(second, clock, "second", "slot-race");
+        await Task.WhenAll(a.BeginReconciliationActivationEpochAsync(1), b.BeginReconciliationActivationEpochAsync(1));
+        await Task.WhenAll(a.CommitReconciliationActivationEpochAsync(1), b.CommitReconciliationActivationEpochAsync(1));
+        var definition = new CronTickerEntity { Id = Guid.NewGuid(), Function = "cron", Expression = "* * * * *" };
+        (await a.InsertCronTickers([definition])).ShouldBe(1);
+        var saved = (await b.GetAllCronTickerExpressions()).Single();
+        async Task<List<Occurrence>> Claim(SableTickerProvider node)
+        {
+            var context = new InternalManagerContext(saved.Id) { DefinitionRevision = saved.DefinitionRevision };
+            return await node.QueueCronTickerOccurrences((clock.UtcNow, [context])).ToListAsync();
+        }
+        var batches = await Task.WhenAll(Claim(a), Claim(b));
+        var acquired = batches.SelectMany(batch => batch).Single();
+        var stored = (await a.GetAllCronTickerOccurrences(x => x.CronTickerId == saved.Id)).Single();
+        stored.Id.ShouldBe(acquired.Id);
+        stored.AcquisitionToken.ShouldBe(acquired.AcquisitionToken);
+    }
+
+    [Test]
     public async Task CronSlotIsUnique()
     {
         await using var store = await Embedded();

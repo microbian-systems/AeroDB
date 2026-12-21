@@ -30,7 +30,7 @@ public sealed partial class SableTickerProvider
     private static T ReadControl<T>(TickerRow row, JsonTypeInfo<T> type) =>
         JsonSerializer.Deserialize(row.Metadata, type) ?? throw new InvalidDataException("Missing operational record.");
 
-    public async Task UpsertNodeAsync(TickerQNodeRecord node, CancellationToken ct = default)
+    public Task UpsertNodeAsync(TickerQNodeRecord node, CancellationToken ct = default) => OnConflict(async () =>
     {
         if (node.ExecutionOwnerId != _owner || node.NodeKey != TickerQClusterIdentity.NodeKey(_owner))
             throw new InvalidOperationException("A worker can only publish its own heartbeat.");
@@ -38,14 +38,17 @@ public sealed partial class SableTickerProvider
         // TickerQ sends the first heartbeat before activation. A heartbeat
         // confers no right to claim work and never changes a job lease.
         await using var s = await _store.LightweightSessionAsync(ct);
+        if (await Epoch(s, ct) is { } epoch)
+            s.FenceExpectedVersion<TickerEpoch>(epoch.Id, epoch.Version);
         var key = "node_" + node.NodeKey;
         var prior = await Find(s, key, ct);
-        if (prior != null && prior.DueTicks > node.LastSeenAtUtc.Ticks) return;
+        if (prior != null && prior.DueTicks > node.LastSeenAtUtc.Ticks) return true;
         var row = prior ?? Record("node", key);
         row.DueTicks = node.LastSeenAtUtc.Ticks;
         Persist(s, row, node, ControlJson.Default.TickerQNodeRecord, prior == null);
         await s.SaveChangesAsync(ct);
-    }
+        return true;
+    }, ct);
 
     public async Task<IReadOnlyList<TickerQNodeRecord>> GetNodesAsync(CancellationToken ct = default)
     {
@@ -60,13 +63,36 @@ public sealed partial class SableTickerProvider
         await using var s = await _store.QuerySessionAsync(ct);
         if (!await IsActive(s, ct) || !Enum.IsDefined(type)) return null;
         var row = await Find(s, Key(type == TickerType.TimeTicker ? Time : Occ, id), ct);
-        if (row == null || row.LeaseTicks <= Now.Ticks) return null;
+        if (row == null) return null;
         var state = State(row);
+        var owner = row;
+        var ownerState = state;
+        Guid? token;
+        if (row.RootKey.Length != 0)
+        {
+            var root = await Find(s, row.RootKey, ct);
+            if (root == null || !root.HasChildren || root.RootKey.Length != 0)
+                return null;
+            owner = root;
+            ownerState = State(root);
+            var generation = ownerState["ChainGeneration"]?.GetValue<Guid>();
+            if (generation is not Guid current || current == Guid.Empty ||
+                state["ChainGeneration"]?.GetValue<Guid>() != current ||
+                ownerState["AcquisitionToken"]?.GetValue<Guid>() != current ||
+                owner.LeaseTicks <= Now.Ticks || string.IsNullOrWhiteSpace(ownerState["LockHolder"]?.GetValue<string>()))
+                return null;
+            token = current;
+        }
+        else
+        {
+            if (row.LeaseTicks <= Now.Ticks) return null;
+            token = state["AcquisitionToken"]?.GetValue<Guid>();
+        }
         return new()
         {
             Type = type, TickerId = id, Status = (TickerStatus)row.JobStatus,
-            ExecutionOwnerId = state["LockHolder"]?.GetValue<string>() ?? "",
-            AcquisitionToken = state["AcquisitionToken"]?.GetValue<Guid>(),
+            ExecutionOwnerId = ownerState["LockHolder"]?.GetValue<string>() ?? "",
+            AcquisitionToken = token,
             ChainActive = Terminal((TickerStatus)row.JobStatus)
         };
     }
@@ -125,15 +151,18 @@ public sealed partial class SableTickerProvider
         return true;
     }, ct);
 
-    public async Task PruneClusterControlAsync(DateTime nodesBeforeUtc, DateTime commandsBeforeUtc, CancellationToken ct = default)
+    public Task PruneClusterControlAsync(DateTime nodesBeforeUtc, DateTime commandsBeforeUtc, CancellationToken ct = default) =>
+        OnConflict(async () =>
     {
         await using var s = await _store.LightweightSessionAsync(ct);
+        await Fence(s, ct);
         var nodes = nodesBeforeUtc.Ticks;
         var commands = commandsBeforeUtc.Ticks;
         var rows = await s.Query<TickerRow>().Where(x => x.PartitionKey == _partition &&
             ((x.Category == "node" && x.DueTicks < nodes) || (x.Category == "command" && x.LeaseTicks < commands)))
             .Take(_batch).ToListAsync(ct);
-        foreach (var row in rows) s.Delete(row);
+        foreach (var row in rows) DeleteObserved(s, row);
         if (rows.Count > 0) await s.SaveChangesAsync(ct);
-    }
+        return true;
+    }, ct);
 }

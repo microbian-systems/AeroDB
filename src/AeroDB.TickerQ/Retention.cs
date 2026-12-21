@@ -52,10 +52,10 @@ public sealed partial class SableTickerProvider
                 var children = await s.Query<TickerRow>().Where(x => x.PartitionKey == _partition && x.RootKey == key)
                     .Take(max).ToListAsync(ct);
                 if (children.Count == 0 || children.Count >= max || children.Any(x => !Eligible(x, cutoffs, now))) continue;
-                foreach (var child in children) s.Delete(child);
+                foreach (var child in children) DeleteObserved(s, child);
                 deleted += children.Count;
             }
-            s.Delete(row);
+            DeleteObserved(s, row);
             deleted++;
         }
         if (deleted != 0) await s.SaveChangesAsync(ct);
@@ -64,12 +64,13 @@ public sealed partial class SableTickerProvider
     }
 
     public Task<RetentionChainBatchResult> DeleteEligibleTimeTickerChainsAsync(RetentionCutoffs cutoffs, int batchSize,
-        RetentionCursor cursor, CancellationToken ct = default) => Sweep(Time, cutoffs, batchSize, cursor, ct);
+        RetentionCursor cursor, CancellationToken ct = default) =>
+        OnConflict(() => Sweep(Time, cutoffs, batchSize, cursor, ct), ct);
 
     public async Task<RetentionBatchResult> DeleteEligibleCronTickerOccurrencesAsync(RetentionCutoffs cutoffs,
         int batchSize, CancellationToken ct = default)
     {
-        var result = await Sweep(Occ, cutoffs, batchSize, RetentionCursor.Start, ct);
+        var result = await OnConflict(() => Sweep(Occ, cutoffs, batchSize, RetentionCursor.Start, ct), ct);
         return new(result.Deleted, result.HasMore);
     }
 }

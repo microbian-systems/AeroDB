@@ -24,6 +24,7 @@ public sealed partial class SableTickerProvider
         var count = 0;
         var keys = new HashSet<string>();
         var slots = new HashSet<string>();
+        var referencedPolicies = new HashSet<long>();
         foreach (var job in jobs)
         {
             switch (job)
@@ -37,8 +38,8 @@ public sealed partial class SableTickerProvider
                 throw new ArgumentException("Repeated ticker ID or schedule slot.");
             var old = await Find(s, row.JobKey, ct);
             if (replace != (old != null)) continue;
-            if (row.PolicyKey.Length != 0 && await GetSchedulePolicyByNameAsync(State(row)["SchedulePolicyName"]!.GetValue<string>(), ct) == null)
-                throw new InvalidOperationException("Missing schedule policy.");
+            if (row.PolicyKey.Length != 0)
+                await RequirePolicyReference(s, State(row)["SchedulePolicyName"]!.GetValue<string>(), referencedPolicies, ct);
             if (job is TimeTickerEntity tree && row.HasChildren && !replace)
                 await InsertChildren(s, tree, keys, ct);
             if (job is Occurrence occurrence)
@@ -73,6 +74,15 @@ public sealed partial class SableTickerProvider
         return count;
     }
 
+    // Sable checks expected versions at the beginning of the save transaction.
+    // A refresh between the eligibility read and that check must abort the
+    // entire batch, including all related rows scheduled for deletion.
+    private static void DeleteObserved(IDocumentSession session, TickerRow row)
+    {
+        session.UpdateExpectedVersion(row, row.Version);
+        session.Delete(row);
+    }
+
     private async Task ClearOccurrences(IDocumentSession s, string key, bool includeHistory, CancellationToken ct)
     {
         var occurrences = await s.Query<TickerRow>()
@@ -81,7 +91,7 @@ public sealed partial class SableTickerProvider
             throw new InvalidOperationException("Cannot change a definition with leased occurrences.");
         foreach (var occurrence in occurrences)
             if (includeHistory || occurrence.JobStatus == (int)TickerStatus.Idle)
-                s.Delete(occurrence);
+                DeleteObserved(s, occurrence);
     }
 
     private Task<int> Remove(string kind, Guid[] ids, CancellationToken ct) =>
@@ -102,10 +112,10 @@ public sealed partial class SableTickerProvider
             {
                 if (Read<TimeTickerEntity>(row, _partition).DeleteBehavior == ChainDeleteBehavior.Restrict)
                     throw new InvalidOperationException("Dependency removal is restricted.");
-                foreach (var child in await Children(s, row.JobKey, ct)) s.Delete(child);
+                foreach (var child in await Children(s, row.JobKey, ct)) DeleteObserved(s, child);
             }
             if (kind == Cron) await ClearOccurrences(s, row.JobKey, true, ct);
-            s.Delete(row);
+            DeleteObserved(s, row);
             count++;
         }
         if (count != 0) await s.SaveChangesAsync(ct);

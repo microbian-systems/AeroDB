@@ -64,7 +64,10 @@ public sealed partial class SableTickerProvider : ITickerExecutionLogPersistence
         };
     }
 
-    public async Task PruneAsync(string partitionKey, long nowUtcTicks, int maxExecutions, int batchSize, CancellationToken ct = default)
+    public Task PruneAsync(string partitionKey, long nowUtcTicks, int maxExecutions, int batchSize, CancellationToken ct = default)
+        => OnConflict(() => PruneBatch(partitionKey, nowUtcTicks, maxExecutions, batchSize, ct), ct);
+
+    private async Task<int> PruneBatch(string partitionKey, long nowUtcTicks, int maxExecutions, int batchSize, CancellationToken ct)
     {
         LogPartition(partitionKey);
         ArgumentOutOfRangeException.ThrowIfNegative(maxExecutions);
@@ -73,16 +76,17 @@ public sealed partial class SableTickerProvider : ITickerExecutionLogPersistence
         await Fence(s, ct);
         var expired = await s.Query<TickerRow>().Where(x => x.PartitionKey == _partition && x.Category == "log" &&
             x.LeaseTicks <= nowUtcTicks).Take(batchSize).ToListAsync(ct);
-        foreach (var row in expired) s.Delete(row);
+        foreach (var row in expired) DeleteObserved(s, row);
         int count = expired.Count;
         if (count < batchSize)
         {
             var excess = await s.Query<TickerRow>().Where(x => x.PartitionKey == _partition && x.Category == "log" &&
                 x.LeaseTicks > nowUtcTicks).OrderByDescending(x => x.DueTicks).ThenBy(x => x.Id)
                 .Skip(maxExecutions).Take(batchSize - count).ToListAsync(ct);
-            foreach (var row in excess) s.Delete(row);
+            foreach (var row in excess) DeleteObserved(s, row);
             count += excess.Count;
         }
         if (count != 0) await s.SaveChangesAsync(ct);
+        return count;
     }
 }

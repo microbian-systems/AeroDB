@@ -59,12 +59,7 @@ public sealed partial class SableTickerProvider : ITickerPersistenceProvider<Tim
                 try { return await attempt(); }
                 finally { _writer.Release(); }
             }
-            catch (InvalidOperationException error) when (retry < 5 &&
-                (error is ConcurrencyException ||
-                 error.GetType() == typeof(InvalidOperationException) &&
-                 error.InnerException is SurrealDb.Net.Exceptions.Rpc.SurrealDbQueryException rejection &&
-                 rejection.Message.EndsWith("Transaction conflict: Transaction write conflict. This transaction can be retried",
-                     StringComparison.Ordinal)))
+            catch (InvalidOperationException error) when (retry < 5 && ConcurrencyException.IsWriteConflict(error))
             {
                 await Task.Delay(Random.Shared.Next(10, 30) << retry, ct);
             }
@@ -121,6 +116,9 @@ public sealed partial class SableTickerProvider : ITickerPersistenceProvider<Tim
 
     // Validate the entire graph before saving any repairs.
     public async Task<TimeTickerChainRepairResult> RepairTimeTickerChainsAsync(CancellationToken ct = default)
+        => await OnConflict(() => TryRepairTimeTickerChainsAsync(ct), ct).ConfigureAwait(false);
+
+    private async Task<TimeTickerChainRepairResult> TryRepairTimeTickerChainsAsync(CancellationToken ct)
     {
         await using var s = await _store.LightweightSessionAsync(ct);
         var epoch = await Epoch(s, ct);
@@ -160,28 +158,47 @@ public sealed partial class SableTickerProvider : ITickerPersistenceProvider<Tim
     {
         if (scope.ScopeKey != _scope.ScopeKey || target != _epoch)
             throw new InvalidOperationException("Scheduler scope or epoch does not match this provider.");
+        // The SDK's checkpoint is opaque. Never reorder it lexically, or
+        // replay a losing checkpoint over a different writer's newer state.
+        string? observed = null;
+        return await OnConflict(() => TryChangeEpoch(target, op, checkpoint,
+            current => StringComparer.Ordinal.Equals(observed ??= current, current), ct), ct).ConfigureAwait(false);
+    }
+
+    private async Task<ActivationEpochState> TryChangeEpoch(long target, Operation op, string? checkpoint,
+        Func<string, bool> stillCurrent, CancellationToken ct)
+    {
         await using var s = await _store.LightweightSessionAsync(ct);
         var row = await Epoch(s, ct);
         var insert = row == null;
-        if (row == null && op == Operation.Read) return ActivationEpochState.PreEpoch;
+        if (row == null && op is Operation.Read or Operation.Advance) return ActivationEpochState.PreEpoch;
         row ??= new TickerEpoch { PartitionKey = _partition };
         bool write = false;
-        if (op == Operation.Begin && row.Generation < target)
+        if (op == Operation.Read || row.Generation > target || (op == Operation.Advance && row.Generation != target))
         {
+            return ActivationState(row);
+        }
+        if (row.Generation < target)
+        {
+            if (op != Operation.Begin) throw new InvalidOperationException("Stale activation.");
             row.Generation = target;
             row.Active = false;
             row.Checkpoint = "";
             write = true;
         }
-        else if (op is Operation.Advance or Operation.Commit)
+        else if (op == Operation.Advance && !row.Active)
         {
-            if (row.Generation != target) throw new InvalidOperationException("Stale activation.");
-            if (!row.Active)
+            ArgumentException.ThrowIfNullOrWhiteSpace(checkpoint);
+            if (stillCurrent(row.Checkpoint) && !StringComparer.Ordinal.Equals(row.Checkpoint, checkpoint))
             {
-                row.Active = op == Operation.Commit;
-                if (op == Operation.Advance) row.Checkpoint = checkpoint ?? throw new ArgumentNullException(nameof(checkpoint));
+                row.Checkpoint = checkpoint;
                 write = true;
             }
+        }
+        else if (op == Operation.Commit && !row.Active)
+        {
+            row.Active = true;
+            write = true;
         }
         if (write)
         {
@@ -190,6 +207,11 @@ public sealed partial class SableTickerProvider : ITickerPersistenceProvider<Tim
             else s.UpdateExpectedVersion(row, row.Version);
             await s.SaveChangesAsync(ct);
         }
+        return ActivationState(row);
+    }
+
+    private static ActivationEpochState ActivationState(TickerEpoch row)
+    {
         return new ActivationEpochState
         {
             Epoch = row.Generation, Checkpoint = row.Checkpoint.Length == 0 ? null : row.Checkpoint,

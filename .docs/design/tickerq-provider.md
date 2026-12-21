@@ -71,8 +71,12 @@ The job table stores indexed due times, lease expiries and unique schedule
 slots. Request bytes are stored independently of the serialized metadata.
 The epoch table holds the generation and checkpoint. Writes check the
 activation generation in the same transaction as the job update.
-Acquisition and lease transitions retry confirmed write conflicts with
-fresh reads. An unknown commit outcome propagates to the caller.
+Activation, acquisition, lease transitions and maintenance retry confirmed
+write conflicts with fresh reads. Checkpoints are opaque. A competing
+checkpoint update wins over a stale retry. Older nodes can observe a higher
+epoch but cannot claim work in it. Deletes check each observed row version
+inside the save transaction. An unknown commit outcome or a failed callback
+after commit propagates to the caller.
 
 Workers check the owner, acquisition token and expiry. An expired queued
 job returns to idle. Running jobs follow the stale policy and restart
@@ -120,7 +124,11 @@ pilot probe, run the following from PowerShell after building Release.
 ```
 
 The script checks the existing namespace, database and marker table,
-then uses a random table prefix. It exercises two independent connections,
+then uses a random table prefix. Two independent server connections
+compete for one cron slot and pause saves while a second writer refreshes
+a heartbeat or log, leases a child, or deletes a referenced policy.
+These races need the server because the embedded engine serializes writes.
+The script also exercises startup and activation on separate connections,
 stops its seed process while a synthetic lease is held, advances the test
 clock and explicitly invokes recovery in a new process. A real TickerQ
 host runs a dependent pair, processes a remote cancellation and catches
@@ -144,7 +152,7 @@ foreach ($name in 'AeroDB.Sable','AeroDB.TickerQ') {
 }
 try {
     $mode = "-p:TickerQProviderTestVersion=$version"
-    dotnet restore $project $mode --source src/AeroDB.TickerQ/bin/Release --source src/AeroDB.Sable/bin/Release --source $cache
+    dotnet restore $project $mode --source "$PWD/src/AeroDB.TickerQ/bin/Release" --source "$PWD/src/AeroDB.Sable/bin/Release" --source $cache
     if ($LASTEXITCODE) { throw "Package restore failed" }
     dotnet build $project -c Release $mode --no-restore
     if ($LASTEXITCODE) { throw "Package build failed" }

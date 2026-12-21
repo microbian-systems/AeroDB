@@ -27,7 +27,7 @@ public partial class ProviderTests
         var phase = Environment.GetEnvironmentVariable("AERODB_TICKERQ_PHASE");
         var user = Console.ReadLine() ?? throw new InvalidOperationException();
         var password = Console.ReadLine() ?? throw new InvalidOperationException();
-        async Task<IDocumentStore> Open(bool initialize)
+        async Task<IDocumentStore> Open(bool initialize, IDocumentSessionListener? listener = null)
         {
             var store = Documents.For(o =>
             {
@@ -37,6 +37,7 @@ public partial class ProviderTests
                 o.Username = user;
                 o.Password = password;
                 o.Schema.AutoCreate = initialize;
+                if (listener != null) o.Listeners.Add(listener);
                 o.ProjectionBuild.EnsureStateTable = false;
                 TickerSchema.Configure(o, "tq_" + suffix);
             });
@@ -55,6 +56,26 @@ public partial class ProviderTests
             await Retention(first);
             await ExerciseRecovery(first, second);
             await Race(first, second);
+            await RaceCronSlot(first, second);
+            // An embedded store serializes its write transactions. Exercise
+            // these interleavings with independent server connections.
+            foreach (var scenario in new Func<IDocumentStore, IDocumentStore, PauseFirstTickerRowDeletion, Task>[]
+            {
+                StaleNodePruneDoesNotDeleteHeartbeatRefreshedAfterCandidateScan,
+                StaleLogPruneDoesNotDeleteArchiveRefreshedAfterCandidateScan,
+                RetentionKeepsTheEntireChainWhenAChildGetsALeaseAfterCandidateScan
+            })
+            {
+                var gate = new PauseFirstTickerRowDeletion();
+                await using var paused = await Open(false, gate);
+                await scenario(paused, second, gate);
+            }
+            foreach (var replace in new[] { false, true })
+            {
+                var gate = new PolicyReferenceSaveGate();
+                await using var paused = await Open(false, gate);
+                await PolicyDeletionCannotRaceTickerPolicyReference(paused, second, gate, replace);
+            }
             if (Environment.GetEnvironmentVariable("AERODB_TICKERQ_LOAD") == "on") await Drain(first, second, 100);
             await Activate(provider);
             var orphan = Job(clock);
@@ -221,7 +242,10 @@ public partial class ProviderTests
                     RequestedAtUtc = DateTime.UtcNow, ExpiresAtUtc = DateTime.UtcNow.AddSeconds(20)
                 })).ShouldBeTrue();
                 await cancelled.Task.WaitAsync(timeout.Token);
-                while ((await remote.GetTimeTickerById(interrupt.Id)).Status != TickerStatus.Cancelled)
+                // The cancellation handler runs before the scheduler acknowledges
+                // the command. Drain both writes before stopping the host.
+                while ((await remote.GetTimeTickerById(interrupt.Id, timeout.Token)).Status != TickerStatus.Cancelled ||
+                       (await provider.GetPendingCommandsAsync(owner.ExecutionOwnerId, 1, timeout.Token)).Count != 0)
                     await Task.Delay(100, timeout.Token);
             }
             else
@@ -257,6 +281,7 @@ public partial class ProviderTests
             var decoded = System.Text.Encoding.UTF8.GetString(bytes.ToArray());
             decoded.Contains("synthetic_unfiltered_marker", StringComparison.Ordinal).ShouldBeFalse();
             decoded.Contains("filtered_test_event", StringComparison.Ordinal).ShouldBeTrue();
+            await host.Services.GetRequiredService<ITickerQHostScheduler>().StopAsync(timeout.Token);
         }
         finally { await host.StopAsync(CancellationToken.None); }
     }

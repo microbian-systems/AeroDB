@@ -1,11 +1,23 @@
 namespace AeroDB.Sable;
 
+internal sealed class RejectedWriteConflict()
+    : InvalidOperationException("SurrealDB rejected a conflicting write; details were redacted.");
+
 /// <summary>
 /// Thrown when an optimistic concurrency check fails —
 /// the document was modified by another session between load and save.
 /// </summary>
 public class ConcurrencyException : InvalidOperationException
 {
+    /// <summary>
+    /// Recognizes a rejected version check, unique index write, or transaction
+    /// conflict. Only retry an idempotent operation after reading fresh state.
+    /// Never unwrap unknown commit outcomes or after-commit callback failures.
+    /// </summary>
+    public static bool IsWriteConflict(Exception error) =>
+        error is ConcurrencyException ||
+        error.GetType() == typeof(InvalidOperationException) && error.InnerException is RejectedWriteConflict;
+
     public Type DocumentType { get; }
     public object? DocumentId { get; }
     public long ExpectedVersion { get; }

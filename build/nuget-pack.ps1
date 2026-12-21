@@ -78,6 +78,7 @@ $libProjects = @(
     "$RepoRoot/src/AeroDB.ML"
     "$RepoRoot/src/AeroDB.Reactive"
     "$RepoRoot/src/AeroDB.SourceGenerators"
+    "$RepoRoot/src/AeroDB.TickerQ"
     "$RepoRoot/src/AeroDB.WolverineFx"
 )
 

@@ -52,7 +52,12 @@ internal sealed class RowRules : AbstractValidator<TickerRow>
         RuleFor(x => x.Category).Must(c => c is "time" or "cron" or "occ" or "node" or "command" or "policy" or "log");
         RuleFor(x => x.Metadata).NotEmpty();
         RuleFor(x => x.Payload).NotNull();
-        RuleFor(x => x.JobStatus).Must(s => Enum.IsDefined((TickerStatus)s));
+        RuleFor(x => x.JobStatus).Must((row, status) => row.Category switch
+        {
+            "command" => Enum.IsDefined((TickerQControlCommandStatus)status),
+            "time" or "occ" or "cron" => Enum.IsDefined((TickerStatus)status),
+            _ => status == 0
+        });
         RuleFor(x => x.DueTicks).InclusiveBetween(0L, DateTime.MaxValue.Ticks);
         RuleFor(x => x.LeaseTicks).InclusiveBetween(0L, DateTime.MaxValue.Ticks);
     }
