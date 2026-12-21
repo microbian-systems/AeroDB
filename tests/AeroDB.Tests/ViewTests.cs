@@ -27,6 +27,27 @@ public class ViewReview : Record
     public string Region { get; set; } = "";
 }
 
+public class ViewReviewSummaryResult
+{
+    [Dahomey.Cbor.Attributes.CborProperty("num")]
+    public long Count { get; set; }
+
+    [Dahomey.Cbor.Attributes.CborProperty("avg_rating")]
+    public double AverageRating { get; set; }
+
+    [Dahomey.Cbor.Attributes.CborProperty("product_id")]
+    public string ProductId { get; set; } = "";
+}
+
+public class ViewActiveUserResult
+{
+    [Dahomey.Cbor.Attributes.CborProperty("name")]
+    public string Name { get; set; } = "";
+
+    [Dahomey.Cbor.Attributes.CborProperty("active")]
+    public bool Active { get; set; }
+}
+
 public class ViewEventLog : Record
 {
     public string Message { get; set; } = "";
@@ -550,46 +571,29 @@ public class ViewTests
         var surrealSession = ((InternalSessionBase)await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None })).Session;
 
         // Create source table with data
-        await surrealSession.RawQuery("DEFINE TABLE view_review SCHEMALESS;", null);
-        await surrealSession.RawQuery(
-            "CREATE view_review CONTENT { Rating: 5, ProductId: 'p1', Category: 'cat1', Region: 'us' };", null);
-        await surrealSession.RawQuery(
-            "CREATE view_review CONTENT { Rating: 3, ProductId: 'p1', Category: 'cat1', Region: 'us' };", null);
-        await surrealSession.RawQuery(
-            "CREATE view_review CONTENT { Rating: 4, ProductId: 'p2', Category: 'cat2', Region: 'eu' };", null);
+        (await surrealSession.RawQuery(
+            "DEFINE TABLE view_review SCHEMALESS;" +
+            "CREATE view_review CONTENT { rating: 5, product_id: 'p1', category: 'cat1', region: 'us' };" +
+            "CREATE view_review CONTENT { rating: 3, product_id: 'p1', category: 'cat1', region: 'us' };" +
+            "CREATE view_review CONTENT { rating: 4, product_id: 'p2', category: 'cat2', region: 'eu' };")).EnsureAllOks();
 
         // Define aggregate view
         var view = new ViewDefinition<ViewReview>("avg_review_test")
             .From<ViewReview>()
-            .WithSelect("count() AS num, math::mean(<float> rating) AS avg_rating, product_id")
+            .WithSelect("count() AS num, math::mean(rating) AS avg_rating, product_id")
             .GroupBy(r => r.ProductId);
 
-        try
-        {
-            // The in-memory engine may not support GROUP BY in DEFINE TABLE ... AS SELECT
-            await schemaManager.EnsureViewAsync(surrealSession, view);
-
-            // Verify the view table exists
-            var infoResponse = await surrealSession.RawQuery("INFO FOR TABLE avg_review_test;");
-            infoResponse.HasErrors.ShouldBeFalse();
-
-            // Try querying
-            var viewResults = await surrealSession.RawQuery("SELECT * FROM avg_review_test;", null);
-            if (!viewResults.HasErrors && viewResults.Count > 0)
-            {
-                var list = viewResults.GetValue<List<object>>(0);
-                list.ShouldNotBeNull();
-            }
-        }
-        catch (Exception ex) when (
-            ex is NotSupportedException
-            || ex.Message.Contains("not supported")
-            || ex.Message.Contains("AS SELECT")
-            || ex.Message.Contains("GROUP BY")
-            || ex.GetType().Name == "SurrealDbEmbeddedException")
-        {
-            // In-memory engine may not support aggregate views — skip query verification
-        }
+        await schemaManager.EnsureViewAsync(surrealSession, view);
+        var viewResults = await surrealSession.RawQuery("SELECT * FROM avg_review_test ORDER BY product_id;");
+        viewResults.EnsureAllOks();
+        var list = viewResults.GetValue<List<ViewReviewSummaryResult>>(0)!;
+        list.Count.ShouldBe(2);
+        list[0].ProductId.ShouldBe("p1");
+        list[0].Count.ShouldBe(2);
+        list[0].AverageRating.ShouldBe(4);
+        list[1].ProductId.ShouldBe("p2");
+        list[1].Count.ShouldBe(1);
+        list[1].AverageRating.ShouldBe(4);
     }
 
     // ════════════════════════════════════════════════════════════
@@ -604,6 +608,8 @@ public class ViewTests
             o.ClientFactory = () => new SurrealDb.Embedded.InMemory.SurrealDbMemoryClient();
             o.Namespace = "test";
             o.Database = "test";
+
+            o.Schema.For<ViewUser>();
 
             // Register views
             o.Views.For<ViewUser>("active_users_init")
@@ -626,6 +632,7 @@ public class ViewTests
 
         var errorLogsInfo = await surrealSession.RawQuery("INFO FOR TABLE error_logs_init;");
         errorLogsInfo.HasErrors.ShouldBeFalse();
+        await AssertActiveUserViewContainsOnlyAliceAsync(surrealSession, "active_users_init");
     }
 
     [Test]
@@ -636,6 +643,9 @@ public class ViewTests
             o.ClientFactory = () => new SurrealDb.Embedded.InMemory.SurrealDbMemoryClient();
             o.Namespace = "test";
             o.Database = "test";
+
+            o.Schema.For<ViewUser>();
+            o.Schema.For<ViewReview>();
 
             o.Views.For<ViewUser>("v_active")
                 .From<ViewUser>()
@@ -663,6 +673,7 @@ public class ViewTests
 
         var info3 = await surrealSession.RawQuery("INFO FOR TABLE v_log_drop;");
         info3.HasErrors.ShouldBeFalse();
+        await AssertActiveUserViewContainsOnlyAliceAsync(surrealSession, "v_active");
     }
 
     [Test]
@@ -673,6 +684,8 @@ public class ViewTests
             o.ClientFactory = () => new SurrealDb.Embedded.InMemory.SurrealDbMemoryClient();
             o.Namespace = "test";
             o.Database = "test";
+
+            o.Schema.For<ViewUser>();
 
             // Can't re-initialize an already initialized store,
             // so we test that defining the same view twice doesn't fail
@@ -699,6 +712,20 @@ public class ViewTests
 
         // Should not throw — DEFINE TABLE IF NOT EXISTS is idempotent
         await schemaManager.EnsureViewAsync(surrealSession, sameView);
+        await AssertActiveUserViewContainsOnlyAliceAsync(surrealSession, "idempotent_view");
+    }
+
+    private static async Task AssertActiveUserViewContainsOnlyAliceAsync(ISurrealDbSession session, string viewName)
+    {
+        (await session.RawQuery(
+            "CREATE view_user:alice CONTENT { name: 'Alice', active: true, role: 'admin' };" +
+            "CREATE view_user:bob CONTENT { name: 'Bob', active: false, role: 'user' };")).EnsureAllOks();
+        var response = await session.RawQuery($"SELECT * FROM {viewName};");
+        response.EnsureAllOks();
+        var rows = response.GetValue<List<ViewActiveUserResult>>(0)!;
+        rows.Count.ShouldBe(1);
+        rows[0].Name.ShouldBe("Alice");
+        rows[0].Active.ShouldBeTrue();
     }
 
     // ════════════════════════════════════════════════════════════
