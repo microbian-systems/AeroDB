@@ -1,8 +1,11 @@
 using System.Security.Cryptography;
+using System.Buffers;
 using AeroDB.Sable;
+using Dahomey.Cbor;
 using NSubstitute;
 using Shouldly;
 using SurrealDb.Net;
+using SurrealDb.Net.Models;
 using SurrealDb.Net.Models.Response;
 using Microsoft.Extensions.Logging;
 
@@ -162,7 +165,7 @@ public class FieldEncryptionPersistenceTests
                 Arg.Any<string>(),
                 Arg.Any<IReadOnlyDictionary<string, object?>?>(),
                 Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new SurrealDbResponse([])));
+            .Returns(Task.FromResult(SuccessfulWriteResponse()));
 
         using var wrapping = CreateWrappingProvider();
         var options = new StoreOptions();
@@ -200,7 +203,7 @@ public class FieldEncryptionPersistenceTests
                 Arg.Any<string>(),
                 Arg.Any<IReadOnlyDictionary<string, object?>?>(),
                 Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new SurrealDbResponse([])));
+            .Returns(Task.FromResult(SuccessfulWriteResponse()));
         var logger = new CapturingLogger();
         var loggerFactory = Substitute.For<ILoggerFactory>();
         loggerFactory.CreateLogger(Arg.Any<string>()).Returns(logger);
@@ -671,6 +674,27 @@ public class FieldEncryptionPersistenceTests
             Exception? exception,
             Func<TState, Exception?, string> formatter)
             => Messages.Add(formatter(state, exception));
+    }
+
+    private static SurrealDbResponse SuccessfulWriteResponse()
+    {
+        var options = SurrealDb.Net.Internals.Cbor.SurrealDbCborOptions.GetCborSerializerOptions(null);
+        var envelope = new Dictionary<string, object?>
+        {
+            ["status"] = "OK",
+            ["time"] = "1ns",
+            ["result"] = new[]
+            {
+                new Dictionary<string, object?>
+                {
+                    ["id"] = RecordId.From("system", "successful-write")
+                }
+            }
+        };
+        var bytes = new ArrayBufferWriter<byte>();
+        Cbor.Serialize(envelope, bytes, options);
+        var result = Cbor.Deserialize<ISurrealDbResult>(bytes.WrittenSpan, options);
+        return new SurrealDbResponse(new List<ISurrealDbResult> { result });
     }
 }
 

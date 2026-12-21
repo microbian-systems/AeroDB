@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>AeroDB.Sable</AssemblyName>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <BaselineDirectory>D:/proj/microbians/ContractorAI/artifacts/aerodb-binary-20261021-06/full-required-write-02/graph/bin/AeroDB.Tests/release</BaselineDirectory>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Reference Include="$(BaselineDirectory)/*.dll" Exclude="$(BaselineDirectory)/AeroDB*.dll" />
+    <Compile Include="../src/AeroDB.Sable/**/*.cs" Exclude="../src/AeroDB.Sable/**/bin/**/*.cs;../src/AeroDB.Sable/**/obj/**/*.cs" />
+    <InternalsVisibleTo Include="AeroDB.Tests" />
+    <InternalsVisibleTo Include="AeroDB.AspNetIdentity" />
+    <InternalsVisibleTo Include="AeroDB.WolverineFx" />
+    <InternalsVisibleTo Include="AeroDB.ML" />
+  </ItemGroup>
+</Project>

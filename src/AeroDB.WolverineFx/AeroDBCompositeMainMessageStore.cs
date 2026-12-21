@@ -32,6 +32,7 @@ internal sealed class AeroDBCompositeMainMessageStore : IMessageStoreWithAgentSu
     public MessageStoreRole Role => MessageStoreRole.Main;
     public List<string> TenantIds => _inner.TenantIds;
     internal AeroDBMainStoreIdentity Identity { get; }
+    internal AeroDBMessageStore Inner => _inner;
     public Uri Uri { get; }
     public bool HasDisposed => _inner.HasDisposed;
     public IMessageInbox Inbox => _inner.Inbox;

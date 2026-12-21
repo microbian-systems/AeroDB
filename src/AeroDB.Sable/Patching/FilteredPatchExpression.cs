@@ -113,11 +113,20 @@ internal class FilteredPatchExpression<T> : IPatchExpression<T>, IDeferredPatch 
 
         if (updateOps.Count > 0)
         {
-            var sets = updateOps.Select(o => MapOperation(o, schema).ToSurrealQL()).ToList();
+            var parameters = new Dictionary<string, object?>(StringComparer.Ordinal);
+            var documentSession = (DocumentSession)session;
+            var sets = updateOps.Select(o =>
+            {
+                var mapped = MapOperation(o, schema);
+                return mapped.ToSurrealQL(value =>
+                    documentSession.TryCreateNativeValueParameter(value, parameters, out var reference)
+                        ? reference
+                        : mapped.FormatValue(value));
+            }).ToList();
             var surql = $"UPDATE {table} SET {string.Join(", ", sets)} WHERE {whereClause};";
             _logger.LogDebug("Applying filtered patch: {SurrealQL}", surql);
             var response = await EmbeddedTransactionRawQuery
-                .ExecuteAsync(surrealdbSession, surql, null, ct)
+                .ExecuteAsync(surrealdbSession, surql, parameters.Count == 0 ? null : parameters, ct)
                 .ConfigureAwait(false);
             response.EnsureAllOks();
         }

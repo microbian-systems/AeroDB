@@ -255,6 +255,7 @@ internal static class CborResultReader
             CborDataItemType.Null => ReadNullIntoObject(ref reader),
             CborDataItemType.Boolean => reader.ReadBoolean(),
             CborDataItemType.String => reader.ReadString(),
+            CborDataItemType.ByteString => reader.ReadByteString().ToArray(),
             CborDataItemType.Signed => reader.ReadInt64(),
             CborDataItemType.Unsigned => reader.ReadUInt64(),
             CborDataItemType.Single => reader.ReadSingle(),

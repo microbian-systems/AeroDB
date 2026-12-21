@@ -101,6 +101,10 @@ public class AeroDBUserStorePasskeyTests
             options.ClientFactory = () => new SurrealDbMemoryClient();
             options.Namespace = uniqueId;
             options.Database = uniqueId;
+            options.Schema.For<AeroDBUserPasskey>()
+                .TableName("user_passkeys")
+                .Identity(passkey => passkey.Id)
+                .Index(passkey => passkey.UserId);
         });
 
         await store.InitializeAsync();

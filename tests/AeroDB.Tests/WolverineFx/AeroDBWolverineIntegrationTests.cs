@@ -63,13 +63,7 @@ public class AeroDBWolverineIntegrationTests
         Action<WolverineOptions>? extraWolverineConfig = null,
         Action<StoreOptions>? configureStore = null)
     {
-        var surrealDbClient = new SurrealDbMemoryClient();
-        var documentStore = Documents.For(o =>
-        {
-            o.ClientFactory = () => surrealDbClient;
-            configureStore?.Invoke(o);
-        });
-        await documentStore.InitializeAsync();
+        var (surrealDbClient, documentStore) = await LegacyWolverineTestStoreSetup.CreateAsync(configureStore);
 
         var host = Host.CreateDefaultBuilder()
             .ConfigureServices(services =>

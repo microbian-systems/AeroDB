@@ -65,7 +65,17 @@ public class AeroDBEntityShimGenerator : IIncrementalGenerator
                 var idType = GetEntityIdType(type, entityInterfaceType);
                 var supportsGeneratedMaterializers = compilation.GetTypeByMetadataName(
                     "AeroDB.Sable.Metadata.GeneratedMaterializer`1") is not null;
-                var sourceText = GenerateShimClass(type, idType, supportsGeneratedMaterializers);
+                var supportsGeneratedStorageProjectors = compilation.GetTypeByMetadataName(
+                    "AeroDB.Sable.Metadata.GeneratedStorageProjector`1") is not null
+                    && compilation.GetTypeByMetadataName(
+                        "AeroDB.Sable.Metadata.GeneratedStorageObject") is not null
+                    && compilation.GetTypeByMetadataName(
+                        "AeroDB.Sable.Metadata.GeneratedStorageProperty") is not null;
+                var sourceText = GenerateShimClass(
+                    type,
+                    idType,
+                    supportsGeneratedMaterializers,
+                    supportsGeneratedStorageProjectors);
                 var hintName = $"{type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat.WithGlobalNamespaceStyle(SymbolDisplayGlobalNamespaceStyle.Omitted)).Replace("global::", "").Replace(".", "_")}.Shim.g.cs";
                 ctx.AddSource(hintName, sourceText);
             }
@@ -113,7 +123,8 @@ public class AeroDBEntityShimGenerator : IIncrementalGenerator
     private static string GenerateShimClass(
         INamedTypeSymbol type,
         ITypeSymbol? idType,
-        bool supportsGeneratedMaterializers)
+        bool supportsGeneratedMaterializers,
+        bool supportsGeneratedStorageProjectors)
     {
         // A required/init-only member makes the legacy shim's `new T()` invalid
         // as well. Emit no shim for that concrete root and leave it on the
@@ -141,8 +152,11 @@ public class AeroDBEntityShimGenerator : IIncrementalGenerator
         sb.AppendLine("    {");
         sb.AppendLine($"        global::AeroDB.Sable.Metadata.MetadataRegistry.RegisterShimType<{fullName}>(typeof({typeName}Shim));");
         var generatesMaterializer = supportsGeneratedMaterializers && CanGenerateMaterializer(type);
+        var generatesStorageProjector = supportsGeneratedStorageProjectors && CanGenerateStorageProjector(type);
         if (generatesMaterializer)
             sb.AppendLine($"        global::AeroDB.Sable.Metadata.MetadataRegistry.RegisterGeneratedMaterializer<{fullName}>(Materialize);");
+        if (generatesStorageProjector)
+            sb.AppendLine($"        global::AeroDB.Sable.Metadata.MetadataRegistry.RegisterGeneratedStorageProjector<{fullName}>(ProjectStorage);");
         sb.AppendLine("    }");
         sb.AppendLine();
 
@@ -234,16 +248,28 @@ public class AeroDBEntityShimGenerator : IIncrementalGenerator
         sb.AppendLine("        return entity;");
         sb.AppendLine("    }");
 
+        var embeddedTypes = new List<INamedTypeSymbol>();
+        if (generatesMaterializer || generatesStorageProjector)
+            CollectEmbeddedTypes(type, embeddedTypes, new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default));
+
         if (generatesMaterializer)
         {
             sb.AppendLine();
             EmitMaterializerMethod(sb, type, "Materialize", root: true);
-            var embeddedTypes = new List<INamedTypeSymbol>();
-            CollectEmbeddedTypes(type, embeddedTypes, new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default));
             foreach (var embedded in embeddedTypes)
             {
                 sb.AppendLine();
                 EmitMaterializerMethod(sb, embedded, EmbeddedMethodName(embedded), root: false);
+            }
+        }
+        if (generatesStorageProjector)
+        {
+            sb.AppendLine();
+            EmitStorageProjectorMethod(sb, type, "ProjectStorage");
+            foreach (var embedded in embeddedTypes)
+            {
+                sb.AppendLine();
+                EmitStorageProjectorMethod(sb, embedded, EmbeddedStorageMethodName(embedded));
             }
         }
         sb.AppendLine("}");
@@ -292,6 +318,72 @@ public class AeroDBEntityShimGenerator : IIncrementalGenerator
         var visiting = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
         return GetPersistentProperties(type).All(property => IsSupportedMaterializerType(property.Type, visiting));
     }
+
+    private static bool CanGenerateStorageProjector(INamedTypeSymbol type)
+    {
+        if (!CanGenerateMaterializer(type))
+            return false;
+
+        return !HasStorageWriteShape(
+            type,
+            new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default),
+            root: true);
+    }
+
+    private static bool HasStorageWriteShape(
+        ITypeSymbol type,
+        HashSet<ITypeSymbol> visiting,
+        bool root = false)
+    {
+        if (type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable)
+            return HasStorageWriteShape(nullable.TypeArguments[0], visiting);
+
+        if (TryGetCollectionElement(type, out var element, out _))
+            return HasStorageWriteShape(element, visiting);
+
+        if (type is not INamedTypeSymbol { TypeKind: TypeKind.Class } named
+            || named.SpecialType == SpecialType.System_String
+            || !visiting.Add(named))
+            return false;
+
+        try
+        {
+            // The root dispatches by exact runtime type. Nested open classes
+            // can carry derived fields that a static projector would drop.
+            if (!root && !named.IsSealed)
+                return true;
+
+            for (var current = named; current is not null && current.SpecialType != SpecialType.System_Object; current = current.BaseType)
+            {
+                if (HasStorageWriteShapeAttribute(current))
+                    return true;
+            }
+
+            foreach (var property in GetPersistentProperties(named))
+            {
+                if (HasStorageWriteShapeAttribute(property)
+                    || HasStorageWriteShape(property.Type, visiting))
+                    return true;
+            }
+
+            return false;
+        }
+        finally
+        {
+            visiting.Remove(named);
+        }
+    }
+
+    private static bool HasStorageWriteShapeAttribute(ISymbol symbol)
+        => symbol.GetAttributes().Any(attribute =>
+        {
+            var attributeType = attribute.AttributeClass;
+            var attributeNamespace = attributeType?.ContainingNamespace.ToDisplayString();
+            return attributeType?.Name != "JsonIgnoreAttribute"
+                && attributeNamespace is not null
+                && (attributeNamespace == "System.Text.Json.Serialization"
+                    || attributeNamespace.StartsWith("System.Text.Json.Serialization.", StringComparison.Ordinal));
+        });
 
     private static bool IsSupportedMaterializerType(ITypeSymbol type, HashSet<ITypeSymbol> visiting)
     {
@@ -450,6 +542,65 @@ public class AeroDBEntityShimGenerator : IIncrementalGenerator
         sb.AppendLine("    }");
     }
 
+    private static void EmitStorageProjectorMethod(
+        StringBuilder sb,
+        INamedTypeSymbol type,
+        string methodName)
+    {
+        var fullName = type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+        sb.AppendLine($"    private static global::AeroDB.Sable.Metadata.GeneratedStorageObject {methodName}({fullName} entity)");
+        sb.AppendLine("    {");
+        sb.AppendLine($"        return new global::AeroDB.Sable.Metadata.GeneratedStorageObject(typeof({fullName}), new global::AeroDB.Sable.Metadata.GeneratedStorageProperty[]");
+        sb.AppendLine("        {");
+        foreach (var property in GetPersistentProperties(type))
+        {
+            var expression = EmitStorageValueExpression(property.Type, $"entity.{property.Name}");
+            sb.AppendLine($"            new global::AeroDB.Sable.Metadata.GeneratedStorageProperty(\"{Escape(property.Name)}\", {expression}),");
+        }
+        sb.AppendLine("        });");
+        sb.AppendLine("    }");
+    }
+
+    private static string EmitStorageValueExpression(ITypeSymbol type, string expression)
+    {
+        if (IsByteArray(type))
+            return $"{expression} is null ? null : global::System.Linq.Enumerable.ToArray({expression})";
+
+        if (TryGetCollectionElement(type, out var element, out var list))
+        {
+            var projectedElement = EmitStorageElementExpression(element, "item");
+            var projection = list
+                ? $"global::System.Linq.Enumerable.ToList(global::System.Linq.Enumerable.Select({expression}, item => {projectedElement}))"
+                : $"global::System.Linq.Enumerable.ToArray(global::System.Linq.Enumerable.Select({expression}, item => {projectedElement}))";
+            return $"{expression} is null ? null : {projection}";
+        }
+
+        if (type is INamedTypeSymbol { TypeKind: TypeKind.Class } embedded
+            && embedded.SpecialType != SpecialType.System_String)
+            return $"{expression} is null ? null : {EmbeddedStorageMethodName(embedded)}({expression})";
+
+        return expression;
+    }
+
+    private static string EmitStorageElementExpression(ITypeSymbol type, string expression)
+    {
+        if (IsByteArray(type))
+            return $"{expression} is null ? null : global::System.Linq.Enumerable.ToArray({expression})";
+
+        if (type is INamedTypeSymbol { TypeKind: TypeKind.Class } embedded
+            && embedded.SpecialType != SpecialType.System_String)
+            return $"{expression} is null ? null : {EmbeddedStorageMethodName(embedded)}({expression})";
+
+        return expression;
+    }
+
+    private static bool IsByteArray(ITypeSymbol type)
+        => type is IArrayTypeSymbol
+        {
+            Rank: 1,
+            ElementType.SpecialType: SpecialType.System_Byte
+        };
+
     private static void EmitPropertyAssignment(
         StringBuilder sb,
         string ownerName,
@@ -560,6 +711,16 @@ public class AeroDBEntityShimGenerator : IIncrementalGenerator
     {
         var identity = type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
         var builder = new StringBuilder("MaterializeEmbedded_");
+        foreach (var character in identity)
+            builder.Append(char.IsLetterOrDigit(character) ? character : '_');
+
+        return builder.ToString();
+    }
+
+    private static string EmbeddedStorageMethodName(INamedTypeSymbol type)
+    {
+        var identity = type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+        var builder = new StringBuilder("ProjectStorageEmbedded_");
         foreach (var character in identity)
             builder.Append(char.IsLetterOrDigit(character) ? character : '_');
 

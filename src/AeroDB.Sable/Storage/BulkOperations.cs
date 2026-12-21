@@ -60,14 +60,23 @@ public static class BulkOperations
         {
             var batch = entities.Skip(i).Take(batchSize).ToList();
 
-            var sql = string.Join(
-                Environment.NewLine,
-                batch.Select(entity => documentSession.BuildBulkCreateStatement(entity, table)));
+            var statements = new List<string>(batch.Count);
+            var parameters = new Dictionary<string, object?>(StringComparer.Ordinal);
+            for (var index = 0; index < batch.Count; index++)
+            {
+                var statement = await documentSession.BuildBulkCreateStatementAsync(
+                    batch[index], table, $"bulk_{index}_", ct).ConfigureAwait(false);
+                statements.Add(statement.Sql);
+                if (statement.Parameters is not null)
+                    foreach (var parameter in statement.Parameters)
+                        parameters.Add(parameter.Key, parameter.Value);
+            }
+            var sql = string.Join(Environment.NewLine, statements);
 
             await documentSession.ExecuteImmediateMutationAsync(
                     typeof(T),
                     (targetSession, cancellationToken) => EmbeddedTransactionRawQuery
-                        .ExecuteAsync(targetSession, sql, null, cancellationToken),
+                        .ExecuteAsync(targetSession, sql, parameters.Count == 0 ? null : parameters, cancellationToken),
                     ct)
                 .ConfigureAwait(false);
             inserted += batch.Count;

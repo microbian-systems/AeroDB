@@ -68,6 +68,9 @@ public class DocumentStore : IDocumentStore, ISessionFactory
             try
             {
 
+        ct.ThrowIfCancellationRequested();
+        var recordSignIn = CreateRecordAccessSignIn(Options.Namespace, Options.Database);
+
         // DatabasePerTenant: skip connecting to a default database;
         // each tenant gets its own database on first session creation.
         if (Options.TenancyStyle == TenancyStyle.DatabasePerTenant)
@@ -126,6 +129,8 @@ public class DocumentStore : IDocumentStore, ISessionFactory
             _client = Options.ClientFactory();
             AeroDBCborOptions.ConfigureClient(_client);
             await _client.Connect(ct).ConfigureAwait(false);
+            if (recordSignIn is not null)
+                await SignInRecordAsync(_client, recordSignIn, ct).ConfigureAwait(false);
             await _client.Use(ns, db, ct).ConfigureAwait(false);
         }
         else
@@ -136,17 +141,17 @@ public class DocumentStore : IDocumentStore, ISessionFactory
                 .WithNamespace(ns)
                 .WithDatabase(db);
 
-            if (!string.IsNullOrWhiteSpace(Options.Username))
+            if (recordSignIn is null && !string.IsNullOrWhiteSpace(Options.Username))
             {
                 surrealOptionsBuilder.WithUsername(Options.Username);
             }
 
-            if (!string.IsNullOrWhiteSpace(Options.Password))
+            if (recordSignIn is null && !string.IsNullOrWhiteSpace(Options.Password))
             {
                 surrealOptionsBuilder.WithPassword(Options.Password);
             }
 
-            if (!string.IsNullOrWhiteSpace(Options.Token))
+            if (recordSignIn is null && !string.IsNullOrWhiteSpace(Options.Token))
             {
                 surrealOptionsBuilder.WithToken(Options.Token);
             }
@@ -157,6 +162,8 @@ public class DocumentStore : IDocumentStore, ISessionFactory
                 surrealOptions,
                 configureCborOptions: AeroDBCborOptions.Configure);
             await _client.Connect(ct).ConfigureAwait(false);
+            if (recordSignIn is not null)
+                await SignInRecordAsync(_client, recordSignIn, ct).ConfigureAwait(false);
             await _client.Use(ns, db, ct).ConfigureAwait(false);
         }
 
@@ -757,6 +764,35 @@ public class DocumentStore : IDocumentStore, ISessionFactory
         ArgumentException.ThrowIfNullOrWhiteSpace(ns);
         ArgumentException.ThrowIfNullOrWhiteSpace(db);
 
+        ct.ThrowIfCancellationRequested();
+        var recordSignIn = CreateRecordAccessSignIn(ns, db);
+        if (recordSignIn is not null)
+        {
+            // A raw child is anonymous even when its parent is authenticated.
+            // Never inherit a supplied parent's wider authority or session state.
+            var child = await client.CreateSession(ct).ConfigureAwait(false);
+            try
+            {
+                await SignInRecordAsync(child, recordSignIn, ct).ConfigureAwait(false);
+                await child.Use(ns, db, ct).ConfigureAwait(false);
+                return child;
+            }
+            catch
+            {
+                try
+                {
+                    await child.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Cleanup must not replace cancellation or expose an SDK
+                    // exception in place of the redacted authentication failure.
+                    _logger.LogWarning("Record-access child session cleanup failed.");
+                }
+                throw;
+            }
+        }
+
         if (client is ISurrealDbSession authenticatedParent)
         {
             var fork = await authenticatedParent.ForkSession(ct).ConfigureAwait(false);
@@ -809,6 +845,57 @@ public class DocumentStore : IDocumentStore, ISessionFactory
             if (session is not null)
                 await session.DisposeAsync().ConfigureAwait(false);
             throw;
+        }
+    }
+
+    private RecordAccessSignIn? CreateRecordAccessSignIn(string? ns, string? db)
+    {
+        if (Options.RecordAccess is not { } credentials)
+            return null;
+
+        if (string.IsNullOrWhiteSpace(Options.Endpoint)
+            || string.IsNullOrWhiteSpace(Options.Namespace)
+            || string.IsNullOrWhiteSpace(Options.Database)
+            || string.IsNullOrWhiteSpace(credentials.Access)
+            || string.IsNullOrWhiteSpace(credentials.Username)
+            || string.IsNullOrWhiteSpace(credentials.Password)
+            || Options.Username is not null
+            || Options.Password is not null
+            || Options.Token is not null
+            || Options.TenancyStyle == TenancyStyle.DatabasePerTenant
+            || !string.Equals(ns, Options.Namespace, StringComparison.Ordinal)
+            || !string.Equals(db, Options.Database, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("Record-access authentication configuration is invalid.");
+        }
+
+        return new RecordAccessSignIn
+        {
+            Namespace = Options.Namespace,
+            Database = Options.Database,
+            Access = credentials.Access,
+            Username = credentials.Username,
+            Password = credentials.Password
+        };
+    }
+
+    private static async Task SignInRecordAsync(
+        ISurrealDbSharedMethods client,
+        RecordAccessSignIn credentials,
+        CancellationToken ct)
+    {
+        try
+        {
+            // The SDK handles the returned database token. Do not retain or log it.
+            await client.SignIn(credentials, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            throw new InvalidOperationException("Record-access authentication failed.");
         }
     }
 

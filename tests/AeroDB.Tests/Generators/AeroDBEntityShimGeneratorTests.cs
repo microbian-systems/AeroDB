@@ -11,7 +11,6 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 using AeroDB.Sable;
 using AeroDB.Sable.Metadata;
 using AeroDB.SourceGenerators;
-using AeroDB.SourceGenerators;
 using TUnit.Core;
 
 namespace AeroDB.Tests.Generators;
@@ -54,7 +53,7 @@ namespace AeroDB.Sable
 
 namespace AeroDB.Sable.Metadata
 {
-    public static class MetadataRegistry
+    public static partial class MetadataRegistry
     {
         public static void Register<T>(ITypeMetadata<T> metadata) { }
         public static void RegisterShimType<TEntity>(Type shimType) { }
@@ -89,17 +88,40 @@ namespace AeroDB.Sable.Metadata
 }
 ";
 
+    private const string GeneratedStorageProjectionTypes = @"
+namespace AeroDB.Sable.Metadata
+{
+    public readonly record struct GeneratedStorageProperty(string ClrPropertyName, object? Value);
+
+    public sealed record GeneratedStorageObject(
+        Type SourceType,
+        IReadOnlyList<GeneratedStorageProperty> Properties);
+
+    public delegate GeneratedStorageObject GeneratedStorageProjector<T>(T entity);
+
+    public static partial class MetadataRegistry
+    {
+        public static void RegisterGeneratedStorageProjector<T>(GeneratedStorageProjector<T> projector) { }
+    }
+}
+";
+
     /// <summary>
     /// Runs the <see cref="AeroDBEntityShimGenerator"/> in-process.
     /// </summary>
-    private static GeneratorDriverRunResult RunGenerator(params string[] sources)
+    private static GeneratorDriverRunResult RunGenerator(params string[] sources) =>
+        RunGeneratorWithAeroDBTypes(AeroDBTypes, sources);
+
+    private static GeneratorDriverRunResult RunGeneratorWithAeroDBTypes(
+        string aeroDbTypes,
+        params string[] sources)
     {
         // Ensure SurrealDB assemblies are loaded
         _ = typeof(SurrealDb.Net.Models.Record);
         _ = typeof(SurrealDb.Net.Models.RecordIdOf<string>);
         _ = typeof(CborPropertyAttribute);
 
-        var allSources = sources.Prepend(AeroDBTypes).ToArray();
+        var allSources = sources.Prepend(aeroDbTypes).ToArray();
         var syntaxTrees = allSources
             .Select(s => CSharpSyntaxTree.ParseText(s, new CSharpParseOptions(LanguageVersion.Latest)))
             .ToArray();
@@ -112,6 +134,7 @@ namespace AeroDB.Sable.Metadata
                 return name != "AeroDB.Sable" && name != "AeroDB.Sable.SourceGenerators";
             })
             .Append(typeof(CborPropertyAttribute).Assembly)
+            .Append(typeof(JsonNumberHandlingAttribute).Assembly)
             .GroupBy(a => a.Location)
             .Select(g => MetadataReference.CreateFromFile(g.Key))
             .Cast<MetadataReference>()
@@ -734,6 +757,131 @@ public sealed class RegisteredMaterializationDocument : AeroDB.Sable.SableDocume
             out _).ShouldBeFalse();
     }
 
+    [Test]
+    public void Generated_storage_projection_is_not_emitted_for_an_older_runtime_contract()
+    {
+        var result = RunGenerator(@"
+public sealed class LegacyProjectionDocument : AeroDB.Sable.SableDocument<long>
+{
+    public byte[] Payload { get; set; } = [];
+}
+");
+
+        var code = GetShimClass(result, "LegacyProjectionDocumentShim").ToFullString();
+
+        code.ShouldNotContain("RegisterGeneratedStorageProjector");
+        code.ShouldNotContain("GeneratedStorageObject");
+    }
+
+    [Test]
+    public void Generated_storage_projection_is_emitted_for_supported_inherited_nested_binary_shapes()
+    {
+        var result = RunGeneratorWithAeroDBTypes(
+            AeroDBTypes + GeneratedStorageProjectionTypes,
+            @"
+using System.Collections.Generic;
+
+public abstract class ProjectionBase : AeroDB.Sable.SableDocument<long>
+{
+    public byte[] BaseBytes { get; set; } = [];
+}
+
+public sealed class ProjectionDocument : ProjectionBase
+{
+    public ProjectionPayload Payload { get; set; } = new();
+    public List<ProjectionPayload> Payloads { get; set; } = [];
+}
+
+public sealed class ProjectionPayload
+{
+    public byte[] Binary { get; set; } = [];
+}
+");
+
+        var code = GetShimClass(result, "ProjectionDocumentShim").ToFullString();
+
+        code.ShouldContain("MetadataRegistry.RegisterGeneratedStorageProjector<global::ProjectionDocument>");
+        code.ShouldContain("GeneratedStorageObject");
+        code.ShouldContain("GeneratedStorageProperty(\"BaseBytes\"");
+        code.ShouldContain("GeneratedStorageProperty(\"Payload\"");
+        code.ShouldContain("GeneratedStorageProperty(\"Payloads\"");
+        code.ShouldContain("GeneratedStorageProperty(\"Binary\"");
+        code.ShouldContain("global::System.Linq.Enumerable.ToArray(");
+        code.ShouldNotContain("JsonSerializer");
+    }
+
+    [Test]
+    public void Generated_storage_projection_falls_back_for_custom_serialization_shapes()
+    {
+        var result = RunGeneratorWithAeroDBTypes(
+            AeroDBTypes + GeneratedStorageProjectionTypes,
+            @"
+using System.Text.Json.Serialization;
+
+public sealed class CustomProjectionDocument : AeroDB.Sable.SableDocument<long>
+{
+    [JsonPropertyName(""payload"")]
+    public byte[] Payload { get; set; } = [];
+}
+");
+
+        var code = GetShimClass(result, "CustomProjectionDocumentShim").ToFullString();
+
+        code.ShouldNotContain("RegisterGeneratedStorageProjector");
+    }
+
+    [Test]
+    public void Generated_storage_projection_falls_back_for_nested_json_write_shape_attributes()
+    {
+        var result = RunGeneratorWithAeroDBTypes(
+            AeroDBTypes + GeneratedStorageProjectionTypes,
+            @"
+using System.Text.Json.Serialization;
+
+public sealed class NumberHandlingProjectionDocument : AeroDB.Sable.SableDocument<long>
+{
+    public NumberHandlingProjectionPayload Payload { get; set; } = new();
+}
+
+public sealed class NumberHandlingProjectionPayload
+{
+    [JsonNumberHandling(JsonNumberHandling.WriteAsString)]
+    public int Count { get; set; }
+}
+");
+
+        var code = GetShimClass(result, "NumberHandlingProjectionDocumentShim").ToFullString();
+
+        code.ShouldNotContain("RegisterGeneratedStorageProjector");
+    }
+
+    [Test]
+    public void Generated_storage_projection_falls_back_for_non_sealed_nested_payloads()
+    {
+        var result = RunGeneratorWithAeroDBTypes(
+            AeroDBTypes + GeneratedStorageProjectionTypes,
+            @"
+public sealed class PolymorphicProjectionDocument : AeroDB.Sable.SableDocument<long>
+{
+    public ExtensibleProjectionPayload Payload { get; set; } = new();
+}
+
+public class ExtensibleProjectionPayload
+{
+    public int Count { get; set; }
+}
+
+public sealed class ExtendedProjectionPayload : ExtensibleProjectionPayload
+{
+    public string AdditionalValue { get; set; } = string.Empty;
+}
+");
+
+        var code = GetShimClass(result, "PolymorphicProjectionDocumentShim").ToFullString();
+
+        code.ShouldNotContain("RegisterGeneratedStorageProjector");
+    }
+
     private static (GeneratorDriverRunResult Result, Compilation OutputCompilation, ImmutableArray<Diagnostic> Diagnostics)
         RunGeneratorAndUpdateCompilation(params string[] sources)
     {
@@ -753,6 +901,7 @@ public sealed class RegisteredMaterializationDocument : AeroDB.Sable.SableDocume
                 return name != "AeroDB.Sable" && name != "AeroDB.Sable.SourceGenerators";
             })
             .Append(typeof(CborPropertyAttribute).Assembly)
+            .Append(typeof(JsonNumberHandlingAttribute).Assembly)
             .GroupBy(assembly => assembly.Location)
             .Select(group => MetadataReference.CreateFromFile(group.Key))
             .Cast<MetadataReference>()

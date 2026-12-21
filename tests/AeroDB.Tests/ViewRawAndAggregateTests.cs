@@ -1,5 +1,6 @@
 using System.Linq.Expressions;
 using AeroDB.Sable;
+using Dahomey.Cbor.Attributes;
 using SurrealDb.Net.Models;
 using SurrealDb.Embedded.InMemory;
 using TUnit.Core;
@@ -21,6 +22,15 @@ public class RawViewProduct : Record
 {
     public string Name { get; set; } = "";
     public decimal Price { get; set; }
+}
+
+public class RawViewAggregateResult
+{
+    [CborProperty("cnt")]
+    public long Count { get; set; }
+
+    [CborProperty("total")]
+    public decimal Total { get; set; }
 }
 
 /// <summary>
@@ -165,7 +175,7 @@ public class ViewRawAndAggregateTests
         var schemaManager = new SchemaManager();
         var view = new ViewDefinition<RawViewOrder>("food_orders_view")
             .From<RawViewOrder>()
-            .RawView("SELECT product, amount FROM raw_view_order WHERE category = 'food'");
+            .RawView("SELECT id, product, amount FROM raw_view_order WHERE category = 'food'");
 
         await schemaManager.EnsureViewAsync(surrealSession, view);
 
@@ -174,15 +184,17 @@ public class ViewRawAndAggregateTests
         var results = await querySession.View<RawViewOrder>("food_orders_view")
             .ToListAsync();
 
-        results.ShouldNotBeNull();
-        results.Count.ShouldBeGreaterThanOrEqualTo(0);
+        results.Count.ShouldBe(2);
+        results.Select(item => item.Product).Order().ToArray().ShouldBe(new[] { "Apple", "Banana" });
 
         // Try with a WHERE on top of the view
         var filtered = await querySession.View<RawViewOrder>("food_orders_view")
             .Where(x => x.Amount > 5)
             .ToListAsync();
 
-        filtered.ShouldNotBeNull();
+        filtered.Count.ShouldBe(1);
+        filtered[0].Product.ShouldBe("Apple");
+        filtered[0].Amount.ShouldBe(10);
     }
 
     // ════════════════════════════════════════════════════════════
@@ -306,9 +318,7 @@ public class ViewRawAndAggregateTests
                 .GroupBy(x => x.Category))
             .ToListAsync();
 
-        results.ShouldNotBeNull();
-        // Results may be empty if deserialization fails silently, but the query should execute
-        // without throwing
+        results.Count.ShouldBe(2);
     }
 
     [Test]
@@ -333,9 +343,11 @@ public class ViewRawAndAggregateTests
             .AggregateQuery(b => b
                 .Count().As("cnt")
                 .Sum(x => x.Amount).As("total"))
-            .ToListAsync();
+            .ToListAsync<RawViewAggregateResult>();
 
-        results.ShouldNotBeNull();
+        results.Count.ShouldBe(1);
+        results[0].Count.ShouldBe(2);
+        results[0].Total.ShouldBe(30);
     }
 
     // ════════════════════════════════════════════════════════════
@@ -360,7 +372,7 @@ public class ViewRawAndAggregateTests
 
         // Define a view with RawView
         var view = new ViewDefinition<RawViewOrder>("raw_test_view")
-            .RawView("SELECT product, amount FROM raw_view_order WHERE amount > 50");
+            .RawView("SELECT id, product, amount FROM raw_view_order WHERE amount > 50");
 
         await schemaManager.EnsureViewAsync(surrealSession, view);
 
@@ -394,8 +406,9 @@ public class ViewRawAndAggregateTests
             o.Namespace = "test";
             o.Database = "test";
 
+            o.Schema.For<RawViewOrder>();
             o.Views.For<RawViewOrder>("raw_view_from_store")
-                .RawView("SELECT count() AS cnt FROM raw_view_order");
+                .RawView("SELECT count() AS cnt FROM raw_view_order GROUP ALL");
         });
 
         await store.InitializeAsync();
@@ -403,5 +416,7 @@ public class ViewRawAndAggregateTests
         var surrealSession = ((InternalSessionBase)await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None })).Session;
         var infoResponse = await surrealSession.RawQuery("INFO FOR TABLE raw_view_from_store;");
         infoResponse.HasErrors.ShouldBeFalse();
+        var rows = await surrealSession.RawQuery("SELECT * FROM raw_view_from_store;");
+        rows.EnsureAllOks();
     }
 }

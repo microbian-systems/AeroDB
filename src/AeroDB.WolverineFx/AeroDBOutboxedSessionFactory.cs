@@ -126,6 +126,66 @@ public sealed class AeroDBOutboxedSessionFactory
 }
 
 /// <summary>
+/// Opens outbox-enrolled sessions against the single configured coordinator
+/// store of a multi-tenant Wolverine composite. It admits only a freshly
+/// unassigned context or a server-reserved ROOT selector, has no tenant routing
+/// capability, and owns neither the document store nor message store.
+/// </summary>
+internal sealed class AeroDBRootOutboxedSessionFactory : IAeroDBRootOutboxedSessionFactory
+{
+    private readonly IDocumentStore _store;
+    private readonly AeroDBMessageStore _messageStore;
+
+    internal AeroDBRootOutboxedSessionFactory(
+        IDocumentStore store,
+        AeroDBCompositeMainMessageStore compositeMainStore)
+    {
+        _store = store ?? throw new ArgumentNullException(nameof(store));
+        ArgumentNullException.ThrowIfNull(compositeMainStore);
+        _messageStore = compositeMainStore.Inner;
+    }
+
+    public async Task<IDocumentSession> OpenSessionAsync(
+        MessageContext context,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        cancellationToken.ThrowIfCancellationRequested();
+        EnsureRootContext(context);
+
+        IDocumentSession? session = null;
+        try
+        {
+            var listener = new FlushOutgoingMessagesOnAeroDBCommit(context, _messageStore);
+            session = await _store
+                .OpenSessionAsync(AeroDBOutboxedSessionFactory.CreateSessionOptions(listener), cancellationToken)
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureRootContext(context);
+            AeroDBOutboxedSessionFactory.ConfigureSession(context, session, listener, _messageStore);
+            return session;
+        }
+        catch
+        {
+            if (session is not null)
+                await session.DisposeAsync().ConfigureAwait(false);
+
+            throw;
+        }
+    }
+
+    private static void EnsureRootContext(MessageContext context)
+    {
+        var tenantId = context.TenantId;
+        if (!string.IsNullOrEmpty(tenantId) && !AeroDBTenantSelector.IsReserved(tenantId))
+        {
+            throw new InvalidOperationException(
+                "A ROOT outboxed session cannot be opened from a customer-tagged message context.");
+        }
+    }
+}
+
+/// <summary>
 /// Dormant factory for a message that has already been assigned to a validated
 /// tenant. It deliberately has no DI registration: activating multi-tenant
 /// Wolverine recovery is a separate, evidence-gated change.

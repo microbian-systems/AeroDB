@@ -1,0 +1,44 @@
+<Project>
+  <!-- Invocation-only verification: build owned projects and generators normally,
+       but never build, format, initialize or modify third-party source. -->
+  <PropertyGroup>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RestoreLockedMode>false</RestoreLockedMode>
+    <NuGetLockFilePath>$(AuditRunDirectory)/locks/$(MSBuildProjectName).packages.lock.json</NuGetLockFilePath>
+  </PropertyGroup>
+  <ItemGroup>
+    <_AuditFrozenDriverReference Include="@(ProjectReference->WithMetadataValue('Filename', 'SurrealDb.Net'));@(ProjectReference->WithMetadataValue('Filename', 'SurrealDb.Reactive'));@(ProjectReference->WithMetadataValue('Filename', 'SurrealDb.Embedded.InMemory'));@(ProjectReference->WithMetadataValue('Filename', 'SurrealDb.Embedded.SurrealKv'))" />
+    <ProjectReference Remove="@(_AuditFrozenDriverReference)" />
+  </ItemGroup>
+  <ItemGroup Condition="'@(_AuditFrozenDriverReference)' != ''">
+    <Reference Include="@(_AuditFrozenDriverReference->'$(AuditFrozenDirectory)/%(Filename).dll')">
+      <Private>true</Private>
+      <ReferenceSourceTarget>ResolveAssemblyReference</ReferenceSourceTarget>
+    </Reference>
+    <!-- These are compile/runtime dependencies formerly supplied transitively by
+         the unchanged driver projects. Use the same frozen receipt binaries. -->
+    <Reference Include="$(AuditFrozenDirectory)/Microsoft.Spatial.dll;$(AuditFrozenDirectory)/Microsoft.IO.RecyclableMemoryStream.dll;$(AuditFrozenDirectory)/Semver.dll;$(AuditFrozenDirectory)/Websocket.Client.dll;$(AuditFrozenDirectory)/System.Reactive.dll;$(AuditFrozenDirectory)/Microsoft.AspNetCore.JsonPatch.SystemTextJson.dll" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" Condition="'$(TargetFramework)' == 'net10.0'" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'AeroDB.Snowflake'">
+    <PackageReference Remove="Aero.Core" />
+    <Reference Include="Aero.Core" HintPath="$(AuditFrozenDirectory)/Aero.Core.dll" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(MSBuildProjectName)' != 'AeroDB.PackageConsumer.Tests' and '$(MSBuildProjectName)' != 'AeroDB.SourceGenerators' and '$(MSBuildProjectName)' != 'AeroDB.Analyzers' and '@(_AuditFrozenDriverReference->WithMetadataValue('Filename', 'SurrealDb.Net'))' == ''">
+    <!-- The normal driver ProjectReference exposes its public types transitively.
+         A frozen raw DLL reference must make that compile dependency explicit. -->
+    <Reference Include="$(AuditFrozenDirectory)/SurrealDb.Net.dll" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(ManagePackageVersionsCentrally)' == 'true'">
+    <PackageReference Update="WolverineFx;WolverineFx.*" VersionOverride="[6.17.1]" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(ManagePackageVersionsCentrally)' != 'true'">
+    <PackageReference Update="WolverineFx;WolverineFx.*" Version="[6.17.1]" />
+  </ItemGroup>
+  <Target Name="ValidateAuditNormalGraph" BeforeTargets="Restore;CollectPackageReferences;PrepareForBuild">
+    <Error Condition="'$(UseArtifactsOutput)' != 'true' or '$(ArtifactsPath)' == '' or '$(AuditRunDirectory)' == '' or '$(AuditFrozenDirectory)' == ''"
+      Text="Audit verification requires explicit isolated artifacts, locks and frozen dependency inputs." />
+    <Error Condition="'@(_AuditFrozenDriverReference)' != '' and !Exists('$(AuditFrozenDirectory)/%(_AuditFrozenDriverReference.Filename).dll')"
+      Text="Frozen driver assembly missing for %(_AuditFrozenDriverReference.Identity)." />
+  </Target>
+</Project>

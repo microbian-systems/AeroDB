@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Reflection;
 using System.Text.Json;
+using AeroDB.Sable.Internals;
 using AeroDB.Sable.Internals.Cbor;
 using AeroDB.Sable.LiveQuery;
 using AeroDB.Sable.Metadata;
@@ -131,17 +132,6 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     /// </summary>
     private static readonly MethodInfo? GetValueMethod = typeof(SurrealDbResponse).GetMethods()
         .FirstOrDefault(m => m.Name == "GetValue" && m.IsGenericMethodDefinition);
-
-    /// <summary>
-    /// Cached <c>MethodInfo</c> for <c>ISurrealDbSession.Create&lt;T&gt;</c>,
-    /// used by <see cref="CreateEntityAsync"/> to avoid reflection lookup on every call.
-    /// </summary>
-    private static readonly MethodInfo? CreateMethod = typeof(ISurrealDbSession).GetMethods()
-        .FirstOrDefault(m => m.Name == nameof(ISurrealDbSession.Create)
-            && m.IsGenericMethodDefinition
-            && m.GetParameters().Length == 3
-            && m.GetParameters()[0].ParameterType == typeof(string)
-            && m.GetParameters()[2].ParameterType == typeof(CancellationToken));
 
     /// <summary>
     /// Cached <c>MethodInfo</c> for <c>ISurrealDbSharedMethods.Upsert&lt;T, T&gt;</c>,
@@ -1243,6 +1233,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                                             targetSession,
                                             $"UPSERT {addedIdentity.Literal} CONTENT",
                                             op.Entity,
+                                            requireRecordResult: true,
                                             ct).ConfigureAwait(false);
                                     }
                                 }
@@ -1295,6 +1286,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                                             targetSession,
                                             $"UPSERT {modifiedIdentity.Literal} MERGE",
                                             op.Entity,
+                                            requireRecordResult: true,
                                             ct).ConfigureAwait(false);
                                     }
                                 }
@@ -1314,6 +1306,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                                         targetSession,
                                         $"CREATE {insertIdentity.Literal} CONTENT",
                                         op.Entity,
+                                        requireRecordResult: true,
                                         ct).ConfigureAwait(false);
                                 }
                                 else
@@ -1344,6 +1337,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                                         targetSession,
                                         $"UPDATE {updateIdentity.Literal} MERGE",
                                         op.Entity,
+                                        requireRecordResult: false,
                                         ct).ConfigureAwait(false);
                                 }
                                 break;
@@ -1400,6 +1394,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                                             targetSession,
                                             $"UPSERT {softDeleteIdentity.Literal} MERGE",
                                             op.Entity,
+                                            requireRecordResult: true,
                                             ct).ConfigureAwait(false);
                                     }
                                 }
@@ -1556,6 +1551,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                                                 targetSession,
                                                 $"UPSERT {projectedIdentity.Literal} MERGE",
                                                 op.Entity,
+                                                requireRecordResult: true,
                                                 ct).ConfigureAwait(false);
                                         }
                                         else
@@ -2090,48 +2086,23 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     }
 
     /// <summary>
-    /// Creates an entity in SurrealDB using <c>Session.Create&lt;T&gt;</c> with the
-    /// correct runtime type, ensuring all properties (including version fields)
-    /// are serialized by the CBOR serializer.
+    /// Creates an entity in SurrealDB with the canonical parameter-bound literal
+    /// writer so native values, including binary fields, retain their storage shape.
     /// </summary>
     private async Task<object?> CreateEntityAsync(Operation op, string table, ISurrealDbSession session, CancellationToken ct)
     {
         if (EncryptedFieldResolver.HasEncryptedFields(op.EntityType, Options.Schema))
             throw new SableEncryptedDocumentRequiresIdException(op.EntityType);
 
-        if (TryBuildSurrealQlObjectLiteral(op.Entity, out var literal))
-        {
-            var response = await ExecuteRawWriteAsync(
-                session,
-                $"CREATE {table} CONTENT {literal}",
-                null,
-                ct).ConfigureAwait(false);
-            ThrowIfRawQueryFailed(response);
-            return DeserializeCreatedEntity(response, op.EntityType);
-        }
-
-        try
-        {
-            // Use dynamic dispatch to invoke the correct generic Create<T> overload.
-            // This avoids reflection issues with Task<T>.Result property.
-            dynamic dynSession = session;
-            dynamic dynEntity = op.Entity;
-            return await dynSession.Create(table, dynEntity, ct).ConfigureAwait(false);
-        }
-        catch
-        {
-            // Fallback to reflection-based Create for types not supported by dynamic dispatch
-            if (CreateMethod is null)
-                return await session.Create(table, op.Entity, ct).ConfigureAwait(false);
-
-            var genericCreate = CreateMethod.MakeGenericMethod(op.EntityType);
-            var rawResult = genericCreate.Invoke(session, [table, op.Entity, ct]);
-            if (rawResult is not Task task) return null;
-
-            await task.ConfigureAwait(false);
-            var resultProp = task.GetType().GetProperty("Result");
-            return resultProp?.GetValue(task);
-        }
+        var protectedLiteral = await BuildSurrealQlObjectLiteralAsync(op.Entity, ct).ConfigureAwait(false);
+        var response = await ExecuteRawWriteAsync(
+            session,
+            $"CREATE {table} CONTENT {protectedLiteral.Literal}",
+            protectedLiteral.Parameters,
+            ct).ConfigureAwait(false);
+        ThrowIfRawQueryFailed(response);
+        RequireSingleRecordWriteResult(response);
+        return DeserializeCreatedEntity(response, op.EntityType);
     }
 
     /// <summary>
@@ -2143,6 +2114,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         ISurrealDbSession session,
         string statementPrefix,
         object entity,
+        bool requireRecordResult,
         CancellationToken ct)
     {
         SurrealDbResponse response;
@@ -2157,6 +2129,8 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         ThrowIfRawQueryFailed(
             response,
             EncryptedFieldResolver.HasEncryptedFields(entity.GetType(), Options.Schema));
+        if (requireRecordResult)
+            RequireSingleRecordWriteResult(response);
     }
 
     private bool TryBuildSurrealQlObjectLiteral(object entity, out string literal)
@@ -2197,9 +2171,25 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             : $"CREATE {table} CONTENT {literal};";
     }
 
+    internal async ValueTask<(string Sql, IReadOnlyDictionary<string, object?>? Parameters)> BuildBulkCreateStatementAsync(
+        object entity,
+        string table,
+        string parameterPrefix,
+        CancellationToken cancellationToken)
+    {
+        GenerateGuidIdentityIfEmpty(entity);
+        var literal = await BuildSurrealQlObjectLiteralAsync(entity, cancellationToken, parameterPrefix)
+            .ConfigureAwait(false);
+        var sql = DocumentIdentityResolver.TryResolve(entity, table, Options.Schema, out var identity)
+            ? $"CREATE {identity.Literal} CONTENT {literal.Literal};"
+            : $"CREATE {table} CONTENT {literal.Literal};";
+        return (sql, literal.Parameters);
+    }
+
     private async ValueTask<ProtectedSurrealQlLiteral> BuildSurrealQlObjectLiteralAsync(
         object entity,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string parameterPrefix = "")
     {
         var entityType = entity.GetType();
         var recordId = GetEntityId(entity);
@@ -2212,13 +2202,33 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         var protectedValues = await EncryptedDocumentTransformer
             .ProtectFieldsAsync(entity, recordId ?? string.Empty, Options, TenantId, cancellationToken)
             .ConfigureAwait(false);
+        var mapping = Options.Schema.Mappings.GetValueOrDefault(entityType);
+        var relationshipByMember = mapping?.GetRelationshipMappings()
+            .Where(relationship => relationship.ClrMemberName is not null
+                                   && relationship.StorageKind == RelationshipStorageKind.RecordLink)
+            .ToDictionary(relationship => relationship.ClrMemberName!, StringComparer.Ordinal);
+
+        // Generated storage clones binary values. Keep encrypted documents on
+        // the established protected-field path so plaintext byte arrays are
+        // never copied into an additional generated-storage object before an
+        // envelope override replaces the field.
+        if (!EncryptedFieldResolver.HasEncryptedFields(entityType, Options.Schema)
+            && UsesGeneratedStorageCompatibleSerializer()
+            && (relationshipByMember is null || relationshipByMember.Count == 0)
+            && MetadataRegistry.TryProjectStorage(entity, out var generatedStorage))
+        {
+            return BuildGeneratedStorageLiteral(generatedStorage, protectedValues, parameterPrefix);
+        }
+
+        NativeBinaryParameterShape.ValidateDocumentContract(entityType, CreateNativeBinarySerializerOptions());
         var properties = entityType
             .GetProperties(BindingFlags.Public | BindingFlags.Instance)
-            .Where(p => p is { CanRead: true, CanWrite: true }
+            .Where(p => p.CanRead
+                        && (p.CanWrite || relationshipByMember?.ContainsKey(p.Name) == true)
                         && p.GetIndexParameters().Length == 0
-                        && p.GetCustomAttribute<System.Text.Json.Serialization.JsonIgnoreAttribute>() is null)
+                        && (relationshipByMember?.ContainsKey(p.Name) == true
+                            || p.GetCustomAttribute<System.Text.Json.Serialization.JsonIgnoreAttribute>() is null))
             .ToArray();
-        var mapping = Options.Schema.Mappings.GetValueOrDefault(entityType);
         var identityProperty = mapping?.IdentityProperty ?? "Id";
         var fields = new List<string>(properties.Length);
         var parameters = new Dictionary<string, object?>(StringComparer.Ordinal);
@@ -2228,17 +2238,32 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             if (string.Equals(property.Name, identityProperty, StringComparison.OrdinalIgnoreCase))
                 continue;
 
+            if (relationshipByMember?.TryGetValue(property.Name, out var relationship) == true)
+            {
+                fields.Add($"{relationship.StorageFieldName}: {ToRelationshipLiteral(property.GetValue(entity), relationship)}");
+                continue;
+            }
+
             var fieldName = MetadataDispatch.GetFieldName(entityType, property.Name, Options.Schema);
             if (protectedValues.PropertyOverrides.TryGetValue(property.Name, out var encrypted))
             {
-                var parameterName = $"__sable_protected_{parameters.Count}";
+                var parameterName = CreateParameterName(parameterPrefix, "protected", parameters.Count);
                 parameters[parameterName] = encrypted;
                 fields.Add($"{fieldName}: ${parameterName}");
+            }
+            else if (TryCreateNativeValueParameter(
+                         property.GetValue(entity),
+                         parameters,
+                         out var nativeParameterReference,
+                         parameterPrefix))
+            {
+                fields.Add($"{fieldName}: {nativeParameterReference}");
             }
             else if (TryCreateDeepValueParameter(
                          property.GetValue(entity),
                          parameters,
-                         out var parameterName))
+                         out var parameterName,
+                         parameterPrefix))
             {
                 fields.Add($"{fieldName}: ${parameterName}");
             }
@@ -2250,7 +2275,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
 
         foreach (var additional in protectedValues.AdditionalStorageFields)
         {
-            var parameterName = $"__sable_protected_{parameters.Count}";
+            var parameterName = CreateParameterName(parameterPrefix, "protected", parameters.Count);
             parameters[parameterName] = additional.Value;
             fields.Add($"{additional.Key}: ${parameterName}");
         }
@@ -2258,6 +2283,167 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         return new ProtectedSurrealQlLiteral(
             "{ " + string.Join(", ", fields) + " }",
             parameters.Count == 0 ? null : parameters);
+    }
+
+    private ProtectedSurrealQlLiteral BuildGeneratedStorageLiteral(
+        GeneratedStorageObject storage,
+        ProtectedDocumentValues protectedValues,
+        string parameterPrefix)
+    {
+        var mapping = Options.Schema.Mappings.GetValueOrDefault(storage.SourceType);
+        var identityProperty = mapping?.IdentityProperty ?? "Id";
+        var fields = new List<string>(storage.Properties.Count);
+        var parameters = new Dictionary<string, object?>(StringComparer.Ordinal);
+
+        foreach (var property in storage.Properties)
+        {
+            if (string.Equals(property.ClrPropertyName, identityProperty, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var fieldName = MetadataDispatch.GetFieldName(
+                storage.SourceType,
+                property.ClrPropertyName,
+                Options.Schema);
+            if (protectedValues.PropertyOverrides.TryGetValue(property.ClrPropertyName, out var encrypted))
+            {
+                var encryptedParameter = CreateParameterName(parameterPrefix, "protected", parameters.Count);
+                parameters[encryptedParameter] = encrypted;
+                fields.Add($"{fieldName}: ${encryptedParameter}");
+            }
+            else if (TryCreateGeneratedStorageParameter(property.Value, parameters, out var parameterName, parameterPrefix))
+            {
+                fields.Add($"{fieldName}: ${parameterName}");
+            }
+            else
+            {
+                fields.Add($"{fieldName}: {ToSurrealQlLiteral(property.Value)}");
+            }
+        }
+
+        foreach (var additional in protectedValues.AdditionalStorageFields)
+        {
+            var parameterName = CreateParameterName(parameterPrefix, "protected", parameters.Count);
+            parameters[parameterName] = additional.Value;
+            fields.Add($"{additional.Key}: ${parameterName}");
+        }
+
+        return new ProtectedSurrealQlLiteral(
+            "{ " + string.Join(", ", fields) + " }",
+            parameters.Count == 0 ? null : parameters);
+    }
+
+    private bool TryCreateGeneratedStorageParameter(
+        object? value,
+        IDictionary<string, object?> parameters,
+        out string parameterName,
+        string parameterPrefix)
+    {
+        parameterName = string.Empty;
+        if (value is null || value is string)
+        {
+            return false;
+        }
+
+        if (value is not (byte[] or GeneratedStorageObject or System.Collections.IDictionary) &&
+            value is not System.Collections.IEnumerable)
+            return false;
+
+        // Generated storage contains owned values. Bind the native shape rather
+        // than passing it through JSON so CBOR byte strings remain byte strings.
+        parameterName = CreateParameterName(parameterPrefix, "value", parameters.Count);
+        parameters[parameterName] = NormalizeGeneratedStorageValue(value, nestedJsonShape: false);
+        return true;
+    }
+
+    private object? NormalizeGeneratedStorageValue(object? value, bool nestedJsonShape)
+    {
+        switch (value)
+        {
+            case null:
+                return null;
+            case byte[] bytes:
+                return bytes.ToArray();
+            case GeneratedStorageObject storage:
+            {
+                var map = new Dictionary<string, object?>(storage.Properties.Count, StringComparer.Ordinal);
+                foreach (var property in storage.Properties)
+                {
+                    var fieldName = GetGeneratedNestedStorageFieldName(property.ClrPropertyName);
+                    map[fieldName] = NormalizeGeneratedStorageValue(property.Value, nestedJsonShape: true);
+                }
+
+                return map;
+            }
+            case System.Collections.IDictionary dictionary:
+            {
+                var map = new Dictionary<string, object?>(StringComparer.Ordinal);
+                foreach (System.Collections.DictionaryEntry entry in dictionary)
+                {
+                    if (entry.Key is not null)
+                        map[Convert.ToString(entry.Key, CultureInfo.InvariantCulture) ?? string.Empty] =
+                            NormalizeGeneratedStorageValue(entry.Value, nestedJsonShape);
+                }
+
+                return map;
+            }
+            case System.Collections.IEnumerable values when value is not string:
+            {
+                var items = new List<object?>();
+                foreach (var item in values)
+                    items.Add(NormalizeGeneratedStorageValue(item, nestedJsonShape));
+
+                return items;
+            }
+            case DateTimeOffset timestamp:
+                return nestedJsonShape ? FormatNestedJsonTimestamp(timestamp) : timestamp;
+            case DateTime timestamp:
+                return nestedJsonShape ? FormatNestedJsonTimestamp(timestamp) : timestamp;
+            case Enum enumValue:
+                return nestedJsonShape
+                    ? Convert.ToInt64(enumValue, CultureInfo.InvariantCulture)
+                    : Options.EnumStorage == EnumStorage.AsString
+                        ? enumValue.ToString()
+                        : Convert.ToInt64(enumValue, CultureInfo.InvariantCulture);
+            case Guid guid:
+                return nestedJsonShape ? guid.ToString("D") : guid;
+            case char character:
+                return character.ToString();
+            default:
+                return value;
+        }
+    }
+
+    private static string FormatNestedJsonTimestamp(DateTimeOffset value) =>
+        JsonSerializer.SerializeToElement(value).GetString()!;
+
+    private static string FormatNestedJsonTimestamp(DateTime value) =>
+        JsonSerializer.SerializeToElement(value).GetString()!;
+
+    private string GetGeneratedNestedStorageFieldName(string clrPropertyName)
+    {
+        var namingPolicy = Options.SerializerOptions is null
+            ? DefaultLiteralSerializerOptions.PropertyNamingPolicy
+            : Options.SerializerOptions.PropertyNamingPolicy;
+        return namingPolicy?.ConvertName(clrPropertyName) ?? clrPropertyName;
+    }
+
+    private bool UsesGeneratedStorageCompatibleSerializer()
+    {
+        var serializer = Options.SerializerOptions;
+        return serializer is null ||
+               (serializer.Converters.Count == 0 &&
+                serializer.TypeInfoResolver is null &&
+                serializer.ReferenceHandler is null &&
+                serializer.DefaultIgnoreCondition == System.Text.Json.Serialization.JsonIgnoreCondition.Never &&
+#pragma warning disable SYSLIB0020
+                !serializer.IgnoreNullValues &&
+#pragma warning restore SYSLIB0020
+                serializer.NumberHandling == System.Text.Json.Serialization.JsonNumberHandling.Strict &&
+                !serializer.IncludeFields &&
+                !serializer.IgnoreReadOnlyFields &&
+                !serializer.IgnoreReadOnlyProperties &&
+                serializer.DictionaryKeyPolicy is null &&
+                serializer.MaxDepth == 0);
     }
 
     /// <summary>
@@ -2268,7 +2454,8 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     private bool TryCreateDeepValueParameter(
         object? value,
         IDictionary<string, object?> parameters,
-        out string parameterName)
+        out string parameterName,
+        string parameterPrefix = "")
     {
         parameterName = string.Empty;
         if (value is null || IsSimpleLiteralValue(value))
@@ -2289,10 +2476,46 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         if (GetMaximumJsonDepth(serialized) <= MaximumInlineLiteralDepth)
             return false;
 
-        parameterName = $"__sable_value_{parameters.Count}";
+        parameterName = CreateParameterName(parameterPrefix, "value", parameters.Count);
         parameters[parameterName] = serialized;
         return true;
     }
+
+    /// <summary>
+    /// Binds a value containing byte arrays as an owned native parameter shape.
+    /// Values without native binary leaves retain their established literal path.
+    /// </summary>
+    internal bool TryCreateNativeValueParameter(
+        object? value,
+        IDictionary<string, object?> parameters,
+        out string parameterReference,
+        string parameterPrefix = "")
+    {
+        parameterReference = string.Empty;
+        if (value is null || IsSimpleLiteralValue(value))
+            return false;
+
+        if (!NativeBinaryParameterShape.TryCreate(
+                value,
+                CreateNativeBinarySerializerOptions(),
+                out var nativeValue))
+        {
+            return false;
+        }
+
+        var parameterName = CreateParameterName(parameterPrefix, "value", parameters.Count);
+        parameters.Add(parameterName, nativeValue);
+        parameterReference = "$" + parameterName;
+        return true;
+    }
+
+    private static string CreateParameterName(string prefix, string category, int ordinal)
+        => $"{prefix}__sable_{category}_{ordinal}";
+
+    private JsonSerializerOptions CreateNativeBinarySerializerOptions()
+        => Options.SerializerOptions is null
+            ? new JsonSerializerOptions(DefaultLiteralSerializerOptions)
+            : new JsonSerializerOptions(Options.SerializerOptions);
 
     private JsonSerializerOptions CreateLiteralSerializerOptions()
     {
@@ -2355,6 +2578,8 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             Enum e => Options.EnumStorage == EnumStorage.AsString
                 ? $"'{e}'"
                 : Convert.ToInt64(e, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture),
+            byte[] => throw new InvalidOperationException(
+                "Native byte arrays must be bound as Sable parameters, not formatted as SurrealQL literals."),
             _ when TryFormatExplicitRecordLinkLiteral(value, out var recordLink) => recordLink,
             System.Collections.IDictionary dictionary => ToSurrealQlDictionaryLiteral(dictionary),
             System.Collections.IEnumerable enumerable when value is not string => ToSurrealQlArrayLiteral(enumerable),
@@ -2499,6 +2724,30 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
     }
 
     /// <summary>
+    /// A permission-filtered CREATE/UPSERT may be OK with no returned row.
+    /// Required single-document writes must prove that a record was returned
+    /// before the unit of work can commit its other operations. Runtime accounts
+    /// therefore need permission to return the written record as well as write it.
+    /// </summary>
+    private static void RequireSingleRecordWriteResult(SurrealDbResponse response)
+    {
+        if (response.Count == 1
+            && CborResultReader.ReadPocoResultStrict(response, 0, out var records)
+                == CborResultReader.StrictPocoResultStatus.Rows
+            && records.Count == 1
+            && records[0].TryGetValue("id", out var id)
+            && id is string recordId
+            && !string.IsNullOrWhiteSpace(recordId))
+        {
+            return;
+        }
+
+        // Do not include SQL, identifiers, field values or server response bodies.
+        throw new InvalidOperationException(
+            "SurrealDB did not return the required written record; details were redacted.");
+    }
+
+    /// <summary>
     /// Resolves the expected version field name for the given entity type.
     /// Delegates to <see cref="MetadataDispatch.GetVersionFieldName"/> which
     /// uses generated metadata when available, with reflection fallback.
@@ -2520,26 +2769,17 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                 encryptedLiteral.Parameters,
                 ct).ConfigureAwait(false);
             ThrowIfRawQueryFailed(encryptedResponse, redactDetails: true);
+            RequireSingleRecordWriteResult(encryptedResponse);
             return;
         }
-        if (TryBuildRelationshipRecordLiteral(record, out var literal)
-            || TryBuildSurrealQlObjectLiteral(record, out literal))
-        {
-            var response = await ExecuteRawWriteAsync(
-                session,
-                $"UPSERT {FormatRecordIdLiteral(rid)} CONTENT {literal}",
-                null,
-                ct).ConfigureAwait(false);
-            ThrowIfRawQueryFailed(response);
-            return;
-        }
-
-        // Use the Upsert method via ISurrealDbSharedMethods interface.
-        // We call the generic method with the record's runtime type.
-        var entityType = record.GetType();
-        var generic = UpsertMethod!.MakeGenericMethod(entityType, entityType);
-        var task = (Task)generic.Invoke(session, [rid, record, ct])!;
-        await task.ConfigureAwait(false);
+        var literal = await BuildSurrealQlObjectLiteralAsync(record, ct).ConfigureAwait(false);
+        var response = await ExecuteRawWriteAsync(
+            session,
+            $"UPSERT {FormatRecordIdLiteral(rid)} CONTENT {literal.Literal}",
+            literal.Parameters,
+            ct).ConfigureAwait(false);
+        ThrowIfRawQueryFailed(response);
+        RequireSingleRecordWriteResult(response);
     }
 
     private sealed record ProtectedSurrealQlLiteral(
@@ -2582,7 +2822,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         return true;
     }
 
-    private static string ToRelationshipLiteral(object? value, RelationshipMapping relationship)
+    private string ToRelationshipLiteral(object? value, RelationshipMapping relationship)
     {
         if (value is null)
             return "NONE";
@@ -2593,7 +2833,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         return ToSingleRelationshipLiteral(value, relationship);
     }
 
-    private static string ToSingleRelationshipLiteral(object? value, RelationshipMapping relationship)
+    private string ToSingleRelationshipLiteral(object? value, RelationshipMapping relationship)
     {
         if (value is null)
             return "NONE";
@@ -2603,6 +2843,9 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
 
         if (value is RecordId recordId)
             return FormatRecordIdLiteral(recordId);
+
+        if (DocumentIdentityResolver.TryResolve(value, relationship.TargetTableName, Options.Schema, out var identity))
+            return identity.Literal;
 
         return ToRecordIdLiteral(relationship.TargetTableName, value);
     }
@@ -3139,9 +3382,16 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             var type = doc.GetType();
             var action = _insertCache.GetOrAdd(type, t =>
             {
-                var method = typeof(DocumentSession).GetMethod(nameof(Insert), 1, [t])!;
+                var method = typeof(DocumentSession).GetMethods(
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+                    .Single(method => method.Name == nameof(QueueStoreOperation)
+                        && method.IsGenericMethodDefinition
+                        && method.GetGenericArguments().Length == 1
+                        && method.GetParameters().Length == 2
+                        && method.GetParameters()[0].ParameterType == method.GetGenericArguments()[0]
+                        && method.GetParameters()[1].ParameterType == typeof(OperationType));
                 var generic = method.MakeGenericMethod(t);
-                return (session, obj) => generic.Invoke(session, [obj]);
+                return (session, obj) => generic.Invoke(session, [obj, OperationType.Insert]);
             });
             action(this, doc);
         }
@@ -3408,6 +3658,8 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
             LogSurrealQuery(sql, parameters);
             var response = await EmbeddedTransactionRawQuery.ExecuteAsync(targetSession, sql, parameters, ct).ConfigureAwait(false);
             response.EnsureAllOks();
+            if (mutation.Kind == ValidatedRecordMutationKind.Create)
+                RequireSingleRecordWriteResult(response);
         }
     }
 

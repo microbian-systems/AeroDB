@@ -23,6 +23,13 @@ public class StoreOptions : IReadOnlyStoreOptions
     public string? Password { get; set; }
     public string? Token { get; set; }
 
+    /// <summary>
+    /// Explicit record-account sign-in for this store's fixed namespace/database.
+    /// Cannot be combined with system credentials, a token, or DatabasePerTenant.
+    /// The database access method must accept the variables <c>user</c> and <c>pass</c>.
+    /// </summary>
+    public RecordAccessCredentials? RecordAccess { get; set; }
+
     public SchemaOptions Schema { get; } = new();
 
     /// <summary>

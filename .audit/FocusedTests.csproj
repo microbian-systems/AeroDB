@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>AeroDB.Tests</AssemblyName>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <BaselineDirectory>D:/proj/microbians/ContractorAI/artifacts/aerodb-binary-20261021-06/full-required-write-02/graph/bin/AeroDB.Tests/release</BaselineDirectory>
+    <SableAssemblyPath Condition="'$(SableAssemblyPath)' == ''">$(BaselineDirectory)/AeroDB.Sable.dll</SableAssemblyPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="TUnit" Version="1.39.0" />
+    <PackageReference Include="Shouldly" Version="4.3.0" />
+    <Reference Include="$(BaselineDirectory)/*.dll" Exclude="$(BaselineDirectory)/AeroDB*.dll" />
+    <Reference Include="AeroDB.Sable" HintPath="$(SableAssemblyPath)" />
+    <Reference Include="AeroDB.WolverineFx" HintPath="$(BaselineDirectory)/AeroDB.WolverineFx.dll" />
+    <Compile Include="../tests/AeroDB.Tests/TestHarness.cs" />
+    <Compile Include="../tests/AeroDB.Tests/Usings.cs" />
+    <Compile Include="../tests/AeroDB.Tests/ViewRawAndAggregateTests.cs" />
+    <Compile Include="../tests/AeroDB.Tests/ViewTests.cs" />
+    <Compile Include="../tests/AeroDB.Tests/QueryAndViewRegressionAuditTests.cs" />
+    <Compile Include="../tests/AeroDB.Tests/WolverineFx/LegacyWolverineTestStoreSetup.cs" />
+    <Compile Include="../tests/AeroDB.Tests/WolverineFx/LegacyWolverineFixtureSetupTests.cs" />
+  </ItemGroup>
+</Project>

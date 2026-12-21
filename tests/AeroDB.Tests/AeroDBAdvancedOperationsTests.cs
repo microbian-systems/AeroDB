@@ -175,8 +175,9 @@ public class AeroDBAdvancedOperationsTests
 
         await store.Advanced.CompletelyRemoveAsync(typeof(AdvSimpleDoc));
 
-        // After REMOVE TABLE the table no longer exists → queries return 0 rows
-        (await CountAsync<AdvSimpleDoc>(store)).ShouldBe(0);
+        // After REMOVE TABLE, strict reads must expose the missing-table error.
+        await Should.ThrowAsync<SurrealDb.Net.Exceptions.Response.ResponseUnsuccessfulException>(
+            () => CountAsync<AdvSimpleDoc>(store));
     }
 
     // ── DeleteAllEventDataAsync ─────────────────────────────────────

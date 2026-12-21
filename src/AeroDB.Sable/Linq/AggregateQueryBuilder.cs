@@ -16,10 +16,13 @@ public class AggregateQueryBuilder<T> where T : class
     /// <summary>GROUP BY column names for the aggregate query.</summary>
     public string? GroupByClause { get; private set; }
 
+    internal bool HasAggregateColumns { get; private set; }
+
     /// <summary>Adds <c>count()</c> aggregate.</summary>
     public AggregateQueryBuilder<T> Count()
     {
         _columns.Add(("count()", null));
+        HasAggregateColumns = true;
         _pendingAlias = true;
         return this;
     }
@@ -28,6 +31,7 @@ public class AggregateQueryBuilder<T> where T : class
     public AggregateQueryBuilder<T> Sum(Expression<Func<T, object?>> field)
     {
         _columns.Add(($"math::sum({GetFieldName(field)})", null));
+        HasAggregateColumns = true;
         _pendingAlias = true;
         return this;
     }
@@ -36,6 +40,7 @@ public class AggregateQueryBuilder<T> where T : class
     public AggregateQueryBuilder<T> Min(Expression<Func<T, object?>> field)
     {
         _columns.Add(($"math::min({GetFieldName(field)})", null));
+        HasAggregateColumns = true;
         _pendingAlias = true;
         return this;
     }
@@ -44,6 +49,7 @@ public class AggregateQueryBuilder<T> where T : class
     public AggregateQueryBuilder<T> Max(Expression<Func<T, object?>> field)
     {
         _columns.Add(($"math::max({GetFieldName(field)})", null));
+        HasAggregateColumns = true;
         _pendingAlias = true;
         return this;
     }
@@ -52,6 +58,7 @@ public class AggregateQueryBuilder<T> where T : class
     public AggregateQueryBuilder<T> Average(Expression<Func<T, object?>> field)
     {
         _columns.Add(($"math::mean({GetFieldName(field)})", null));
+        HasAggregateColumns = true;
         _pendingAlias = true;
         return this;
     }

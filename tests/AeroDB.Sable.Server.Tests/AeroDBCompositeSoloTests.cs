@@ -110,29 +110,32 @@ public sealed class AeroDBCompositeSoloTests
         await using var host = await RunningHost.StartAsync(fixture, directory, documents, ct);
         var node = new Wolverine.Runtime.Agents.WolverineNode
         {
-            NodeId = Guid.NewGuid(),
-            AssignedNodeNumber = 73,
+            NodeId = host.Runtime.Options.UniqueNodeId,
+            AssignedNodeNumber = host.Runtime.Options.Durability.AssignedNodeNumber,
             Description = "composite-authority-round-trip",
             ControlUri = new Uri("loopback://composite-authority-round-trip"),
             Version = new Version(6, 17, 1),
-            Started = DateTimeOffset.UtcNow,
-            LastHealthCheck = DateTimeOffset.UtcNow
+            Started = new DateTimeOffset(2026, 10, 21, 16, 15, 0, TimeSpan.Zero),
+            LastHealthCheck = new DateTimeOffset(2026, 10, 21, 16, 16, 0, TimeSpan.Zero)
         };
 
         host.Store.Role.ShouldBe(MessageStoreRole.Composite);
-        await host.Store.Nodes.PersistAsync(node, ct);
+        var assigned = await host.Store.Nodes.PersistAsync(node, ct);
 
         var persisted = (await host.Store.Nodes.LoadAllNodesAsync(ct))
-            .Single(candidate => candidate.NodeId == node.NodeId);
+            .Single(candidate => candidate.NodeId == host.Runtime.Options.UniqueNodeId);
 
-        persisted.AssignedNodeNumber.ShouldBe(node.AssignedNodeNumber);
+        assigned.ShouldBeGreaterThan(0);
+        persisted.AssignedNodeNumber.ShouldBe(assigned);
+        persisted.AssignedNodeNumber.ShouldBeGreaterThan(0);
+        persisted.NodeId.ShouldBe(host.Runtime.Options.UniqueNodeId);
         persisted.Description.ShouldBe(node.Description);
         persisted.ControlUri.ShouldBe(node.ControlUri);
         persisted.Version.ShouldBe(node.Version);
         persisted.Started.ShouldBe(node.Started);
         persisted.LastHealthCheck.ShouldBe(node.LastHealthCheck);
 
-        await host.Store.Nodes.DeleteAsync(node.NodeId, node.AssignedNodeNumber);
+        await host.Store.Nodes.DeleteAsync(node.NodeId, assigned);
     }
 
     [Test]

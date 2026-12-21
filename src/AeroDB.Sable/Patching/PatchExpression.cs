@@ -227,11 +227,20 @@ public class PatchExpression<T> : IPatchExpression<T>, IDeferredPatch where T : 
         // Execute UPDATE SET for all non-rename operations
         if (updateOps.Count > 0)
         {
-            var sets = updateOps.Select(o => MapOperation(o, schema).ToSurrealQL()).ToList();
+            var parameters = new Dictionary<string, object?>(StringComparer.Ordinal);
+            var documentSession = (DocumentSession)session;
+            var sets = updateOps.Select(o =>
+            {
+                var mapped = MapOperation(o, schema);
+                return mapped.ToSurrealQL(value =>
+                    documentSession.TryCreateNativeValueParameter(value, parameters, out var reference)
+                        ? reference
+                        : mapped.FormatValue(value));
+            }).ToList();
             var surql = $"UPDATE {identity.Literal} SET {string.Join(", ", sets)};";
             _logger.LogDebug("Applying patch: {SurrealQL}", surql);
             var response = await EmbeddedTransactionRawQuery
-                .ExecuteAsync(surrealdbSession, surql, null, ct)
+                .ExecuteAsync(surrealdbSession, surql, parameters.Count == 0 ? null : parameters, ct)
                 .ConfigureAwait(false);
             EnsureUpdateSucceededOrTargetTableIsMissing(response, table);
         }
