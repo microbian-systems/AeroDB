@@ -108,7 +108,7 @@ public partial class ProviderTests
     }
 
     [Test]
-    public async Task SchedulerDispatch()
+    public async Task RegisteredSchedulerAcquiresPersistedJobsAndSharesTheLogStore()
     {
         if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AERODB_TICKERQ_LICENSE")))
         {
@@ -118,7 +118,23 @@ public partial class ProviderTests
         await using var store = await Embedded();
         var id = Guid.NewGuid();
         await SeedTimers(store, id);
-        await RunScheduler(store, store, id, true);
+        // Hosted dispatch and graceful shutdown are exercised by both server
+        // phases in Pilot. The native embedded driver cannot safely cancel an
+        // in-flight callback while background polling services are stopping.
+        var builder = Host.CreateApplicationBuilder();
+        ConfigureScheduler(builder, store);
+        using var host = builder.Build();
+        var provider = host.Services.GetRequiredService<ITickerPersistenceProvider<TimeTickerEntity, CronTickerEntity>>()
+            .ShouldBeOfType<SableTickerProvider>();
+        host.Services.GetRequiredService<ITickerExecutionLogPersistence>().ShouldBeSameAs(provider);
+        (await provider.GetReconciliationActivationStateAsync()).Epoch.ShouldBe(1);
+        await provider.BeginReconciliationActivationEpochAsync(2);
+        await provider.CommitReconciliationActivationEpochAsync(2);
+        var acquired = (await provider.AcquireImmediateTimeTickersAsync([id])).Single();
+        acquired.Children.Single().Function.ShouldBe("dependent");
+        var lease = new AcquisitionLease(id, acquired.AcquisitionToken);
+        (await provider.TransitionQueuedTimeTickersToInProgressAsync([lease])).Single().ShouldBe(id);
+        (await provider.GetAllCronTickerExpressions()).Single().Function.ShouldBe("missed");
     }
 
     private static async Task SeedTimers(IDocumentStore store, Guid id)
@@ -148,15 +164,9 @@ public partial class ProviderTests
         Id = Guid.NewGuid(), Function = "interrupt", ExecutionTime = DateTime.UtcNow.AddSeconds(1)
     };
 
-    private static async Task RunScheduler(IDocumentStore store, IDocumentStore control, Guid id, bool execute)
+    private static void ConfigureScheduler(HostApplicationBuilder builder, IDocumentStore store)
     {
-        var builder = Host.CreateApplicationBuilder();
         builder.Logging.ClearProviders();
-        var calls = 0;
-        var caughtUp = 0;
-        int dependent = 0;
-        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         builder.Services.AddTickerQ(options =>
         {
             options.ConfigureExecutionLogs(logs =>
@@ -170,6 +180,18 @@ public partial class ProviderTests
                 .UseLicense(Environment.GetEnvironmentVariable("AERODB_TICKERQ_LICENSE")!)
                 .IgnoreSeedDefinedCronTickers();
         });
+        builder.Services.UseSableTickerStore(store);
+    }
+
+    private static async Task RunScheduler(IDocumentStore store, IDocumentStore control, Guid id, bool execute)
+    {
+        var builder = Host.CreateApplicationBuilder();
+        ConfigureScheduler(builder, store);
+        var calls = 0;
+        var caughtUp = 0;
+        int dependent = 0;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         builder.Services.MapTicker("verify", (TickerFunctionContext context, IServiceProvider services, CancellationToken ct) =>
         {
             Interlocked.Increment(ref calls);
@@ -197,7 +219,6 @@ public partial class ProviderTests
                 throw;
             }
         });
-        builder.Services.UseSableTickerStore(store);
         using var host = builder.Build();
         var provider = host.Services.GetRequiredService<ITickerPersistenceProvider<TimeTickerEntity, CronTickerEntity>>()
             .ShouldBeOfType<SableTickerProvider>();

@@ -112,9 +112,14 @@ outbox semantics in the consuming workflow.
 ## Reproducing the tests
 
 From AeroDB, set `AERODB_TICKERQ_LICENSE` to the path of a local offline
-certificate for the stock host test. Keep the certificate out of Git.
+certificate for the registration and server tests. Keep the certificate out of Git.
 Run `dotnet run -c Release --project tests/AeroDB.TickerQ.Tests`. The
 server test is opt-in and skips during the ordinary embedded run.
+Use server-backed SurrealDB for hosted schedulers. The 1.0.1 embedded
+driver can complete an already-cancelled native request during shutdown
+and terminate the process. The embedded suite verifies registration,
+acquisition and storage without background polling. The server probe
+exercises actual dispatch, cancellation, graceful shutdown and restart.
 
 With explicit approval for two temporary tables in the existing Docker
 pilot probe, run the following from PowerShell after building Release.
