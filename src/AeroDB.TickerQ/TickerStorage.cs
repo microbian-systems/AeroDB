@@ -15,6 +15,12 @@ public sealed class TickerRow : SableDocument, IVersioned
     public int JobStatus { get; set; }
     public long DueTicks { get; set; }
     public long LeaseTicks { get; set; }
+    public long ExecutedTicks { get; set; }
+    public string PolicyKey { get; set; } = "";
+    public string RootKey { get; set; } = "";
+    public bool HasChildren { get; set; }
+    public long OrderHigh { get; set; }
+    public long OrderLow { get; set; }
     public byte[] Metadata { get; set; } = [];
     public byte[] Payload { get; set; } = [];
     public bool HasPayload { get; set; }
@@ -43,7 +49,7 @@ internal sealed class RowRules : AbstractValidator<TickerRow>
         RuleFor(x => x.PartitionKey).NotEmpty();
         RuleFor(x => x.JobKey).NotEmpty();
         RuleFor(x => x.SlotKey).NotEmpty();
-        RuleFor(x => x.Category).Must(c => c is "time" or "cron" or "occ");
+        RuleFor(x => x.Category).Must(c => c is "time" or "cron" or "occ" or "node" or "command" or "policy" or "log");
         RuleFor(x => x.Metadata).NotEmpty();
         RuleFor(x => x.Payload).NotNull();
         RuleFor(x => x.JobStatus).Must(s => Enum.IsDefined((TickerStatus)s));
@@ -79,7 +85,10 @@ public static class TickerSchema
             .UniqueIndex(x => new { x.PartitionKey, x.SlotKey })
             .Index(x => new { x.PartitionKey, x.Category, x.JobStatus, x.DueTicks })
             .Index(x => new { x.PartitionKey, x.Category, x.JobStatus, x.LeaseTicks })
-            .Index(x => new { x.PartitionKey, x.DefinitionKey });
+            .Index(x => new { x.PartitionKey, x.DefinitionKey })
+            .Index(x => new { x.PartitionKey, x.RootKey })
+            .Index(x => new { x.PartitionKey, x.PolicyKey })
+            .Index(x => new { x.PartitionKey, x.Category, x.JobStatus, x.ExecutedTicks, x.OrderHigh, x.OrderLow });
         var epochs = options.Schema.For<TickerEpoch>();
         epochs.UseOptimisticConcurrency = true;
         epochs.TableName(prefix + "_epoch").UniqueIndex(x => x.PartitionKey);

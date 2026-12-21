@@ -18,12 +18,13 @@ public partial class ProviderTests
         public DateTime UtcNow { get; set; } = new(2026, 12, 20, 12, 0, 0, DateTimeKind.Utc);
     }
 
-    private static async Task<IDocumentStore> Embedded()
+    private static async Task<IDocumentStore> Embedded(IDocumentSessionListener? listener = null)
     {
         var store = Documents.For(o =>
         {
             o.Namespace = "scheduler";
             o.Database = "test";
+            if (listener != null) o.Listeners.Add(listener);
             o.ClientFactory = () => new SurrealDb.Embedded.InMemory.SurrealDbMemoryClient();
             o.ProjectionBuild.EnsureStateTable = false;
             TickerSchema.Configure(o);
@@ -202,7 +203,11 @@ public partial class ProviderTests
         var lease = new AcquisitionLease(item.Id, item.AcquisitionToken);
         (await p.TransitionQueuedCronOccurrencesToInProgressAsync([lease])).Single().ShouldBe(item.Id);
         await Should.ThrowAsync<InvalidOperationException>(() => p.RemoveCronTickers([saved.Id]));
-        (await p.CommitTerminalTickerAsync(Finish(lease, TickerType.CronTickerOccurrence))).ShouldBeTrue();
+        var completed = Finish(lease, TickerType.CronTickerOccurrence);
+        completed.ParentId = Guid.NewGuid();
+        (await p.CommitTerminalTickerAsync(completed)).ShouldBeFalse();
+        completed.ParentId = saved.Id;
+        (await p.CommitTerminalTickerAsync(completed)).ShouldBeTrue();
         (await p.RemoveCronTickers([saved.Id])).ShouldBe(1);
         (await p.GetAllCronTickerOccurrences(x => true)).ShouldBeEmpty();
     }

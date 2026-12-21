@@ -14,6 +14,13 @@ public static class TickerRegistration
         if (!services.Any(d => d.ServiceType == typeof(SchedulerOptionsBuilder)))
             throw new InvalidOperationException("Register TickerQ before selecting the Sable provider.");
         services.RemoveAll<ITickerPersistenceProvider<TimeTickerEntity, CronTickerEntity>>();
+        services.TryAddSingleton<ITickerExecutionLogPersistence>(sp =>
+        {
+            var logs = sp.GetRequiredService<ExecutionLogOptions>();
+            if (logs.PersistToDatabase && logs.Redact == null)
+                throw new InvalidOperationException("Set an execution log redactor before enabling log persistence.");
+            return (SableTickerProvider)sp.GetRequiredService<ITickerPersistenceProvider<TimeTickerEntity, CronTickerEntity>>();
+        });
         return services.AddSingleton<ITickerPersistenceProvider<TimeTickerEntity, CronTickerEntity>>(sp =>
         {
             var options = sp.GetRequiredService<SchedulerOptionsBuilder>();
@@ -24,7 +31,7 @@ public static class TickerRegistration
     }
 }
 
-/// <summary>Fixed-partition provider for independent time jobs and runtime cron definitions.</summary>
+/// <summary>Fixed-partition provider for time jobs, dependent steps and runtime cron definitions.</summary>
 public sealed partial class SableTickerProvider : ITickerPersistenceProvider<TimeTickerEntity, CronTickerEntity>
 {
     private readonly IDocumentStore _store;
@@ -39,19 +46,27 @@ public sealed partial class SableTickerProvider : ITickerPersistenceProvider<Tim
     // Sable reports a failed version check directly. A conflict at SurrealDB
     // commit instead carries a server rejection under SaveChanges' wrapper.
     // Never replay a transport timeout or an unacknowledged commit.
-    private static async Task<T> OnConflict<T>(Func<Task<T>> attempt, CancellationToken ct)
+    // The epoch fence is a write. Queue local contenders before starting
+    // their snapshots, while separate providers still compete in SurrealDB.
+    private readonly SemaphoreSlim _writer = new(1, 1);
+    private async Task<T> OnConflict<T>(Func<Task<T>> attempt, CancellationToken ct)
     {
         for (var retry = 0; ; retry++)
         {
-            try { return await attempt(); }
-            catch (InvalidOperationException error) when (retry < 3 &&
+            try
+            {
+                await _writer.WaitAsync(ct);
+                try { return await attempt(); }
+                finally { _writer.Release(); }
+            }
+            catch (InvalidOperationException error) when (retry < 5 &&
                 (error is ConcurrencyException ||
                  error.GetType() == typeof(InvalidOperationException) &&
                  error.InnerException is SurrealDb.Net.Exceptions.Rpc.SurrealDbQueryException rejection &&
                  rejection.Message.EndsWith("Transaction conflict: Transaction write conflict. This transaction can be retried",
                      StringComparison.Ordinal)))
             {
-                await Task.Delay(Random.Shared.Next(2, 12) << retry, ct);
+                await Task.Delay(Random.Shared.Next(10, 30) << retry, ct);
             }
         }
     }
@@ -104,9 +119,7 @@ public sealed partial class SableTickerProvider : ITickerPersistenceProvider<Tim
     public bool SupportsReconciliationActivationEpoch => true;
     public bool SupportsTimeTickerChainRepair => true;
 
-    // Only independent jobs can enter this store. TickerQ models each as a
-    // singleton graph whose root is itself. Reject unsupported graphs before
-    // saving any repairs, including when upgrading an earlier store.
+    // Validate the entire graph before saving any repairs.
     public async Task<TimeTickerChainRepairResult> RepairTimeTickerChainsAsync(CancellationToken ct = default)
     {
         await using var s = await _store.LightweightSessionAsync(ct);
@@ -116,13 +129,19 @@ public sealed partial class SableTickerProvider : ITickerPersistenceProvider<Tim
         s.FenceExpectedVersion<TickerEpoch>(epoch.Id, epoch.Version);
         var jobs = await s.Query<TickerRow>().Where(x => x.PartitionKey == _partition && x.Category == Time).ToListAsync(ct);
         int repaired = 0;
+        var children = jobs.Where(r => r.RootKey.Length != 0).ToLookup(x => x.RootKey);
+        var roots = jobs.Where(r => r.RootKey == "" && r.HasChildren).Select(r => r.JobKey).ToHashSet();
+        if (children.Any(group => !roots.Contains(group.Key)))
+            throw new InvalidDataException("Orphaned dependency graph.");
         foreach (var row in jobs)
         {
             ct.ThrowIfCancellationRequested();
+            if (row.RootKey != "") continue;
             var job = Read<TimeTickerEntity>(row, _partition);
-            if (job.ParentId.HasValue || job.Children is { Count: > 0 } || job.ChainGeneration.HasValue ||
+            if (job.ParentId.HasValue || job.Children is { Count: > 0 } ||
                 job.ChainRetryFromId.HasValue || job.OriginCronTickerId.HasValue)
-                throw new NotSupportedException("Found a non-independent time job during reconciliation.");
+                throw new NotSupportedException("Unsupported time graph during reconciliation.");
+            if (row.HasChildren) Attach(job, children[row.JobKey].ToArray());
             if (job.ChainRootId == job.Id) continue;
             var state = State(row);
             state["ChainRootId"] = job.Id;

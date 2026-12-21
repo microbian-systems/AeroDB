@@ -15,7 +15,8 @@ public sealed partial class SableTickerProvider
 
     private bool Held(TickerRow row, JsonObject state, AcquisitionLease lease, DateTime now) =>
         lease.AcquisitionToken is { } token && token != Guid.Empty && row.LeaseTicks > now.Ticks &&
-        row.JobStatus is (int)TickerStatus.Queued or (int)TickerStatus.InProgress &&
+        (row.JobStatus is (int)TickerStatus.Queued or (int)TickerStatus.InProgress ||
+            row.HasChildren && Terminal((TickerStatus)row.JobStatus)) &&
         state["AcquisitionToken"]?.GetValue<Guid>() == token && state["LockHolder"]?.GetValue<string>() == _owner;
 
     private Task<bool> Change(string kind, Guid id, Func<TickerRow, JsonObject, DateTime, bool> change, CancellationToken ct)
@@ -126,6 +127,14 @@ public sealed partial class SableTickerProvider
         if (!await IsActive(s, ct)) return new();
         var cutoff = Now.Ticks;
         int times = 0, crons = 0, cancelledTimes = 0, cancelledCrons = 0;
+        var abandoned = await s.Query<TickerRow>().Where(x => x.PartitionKey == _partition && x.Category == Time &&
+            x.JobStatus >= (int)TickerStatus.Done && x.HasChildren == true && x.LeaseTicks > 0 && x.LeaseTicks <= cutoff)
+            .Take(_batch).ToListAsync(ct);
+        foreach (var row in abandoned)
+        {
+            var root = Read<TimeTickerEntity>(row, _partition);
+            cancelledTimes += await FinishChain(new(root.Id, root.AcquisitionToken), true, ct);
+        }
         foreach (var kind in new[] { Time, Occ })
         foreach (var status in new[] { (int)TickerStatus.Queued, (int)TickerStatus.InProgress })
         {
@@ -165,20 +174,30 @@ public sealed partial class SableTickerProvider
     private Task<bool> Apply(string kind, InternalFunctionContext context, bool final, CancellationToken ct)
     {
         if (!string.IsNullOrEmpty(context.RuntimePartitionKey)) CheckPartition(context.RuntimePartitionKey);
-        if (context.ResultEnvelope != null || context.ParentId != null || context.RetainsChainLease)
-            throw new NotSupportedException("Chains and result publication are not supported.");
+        if (context.ResultEnvelope != null) throw new NotSupportedException("Result publication is not supported.");
+        // TickerQ also sets ParentId on ordinary cron executions. It is the
+        // definition ID there, not a dependency on a time job.
+        if (kind == Time && context.ParentId.HasValue) return ApplyChild(context, ct);
         var fields = context.GetPropsToUpdate();
         bool tracksStatus = fields.Contains(nameof(context.Status));
         if (final && (!tracksStatus || !Terminal(context.Status))) return Task.FromResult(false);
         var lease = new AcquisitionLease(context.TickerId, context.AcquisitionToken);
         return Change(kind, context.TickerId, (row, state, now) =>
         {
-            if (!Held(row, state, lease, now)) return false;
+            if (!Held(row, state, lease, now) || Terminal((TickerStatus)row.JobStatus)) return false;
+            if (kind == Occ && context.ParentId is Guid definition && row.DefinitionKey != Key(Cron, definition)) return false;
+            if (!final && tracksStatus && context.Status == TickerStatus.Idle && context.ReleaseLock)
+            {
+                if (row.JobStatus != (int)TickerStatus.Queued) return false;
+                state["Status"] = (int)TickerStatus.Idle;
+                ClearLease(state);
+                return true;
+            }
             if (tracksStatus)
             {
                 if (!Terminal(context.Status) && context.Status != TickerStatus.InProgress) return false;
                 state["Status"] = (int)context.Status;
-                if (Terminal(context.Status)) ClearLease(state);
+                if (Terminal(context.Status) && !row.HasChildren) ClearLease(state);
             }
             if (fields.Contains(nameof(context.RetryCount))) state["RetryCount"] = context.RetryCount;
             if (fields.Contains(nameof(context.ElapsedTime))) state["ElapsedTime"] = context.ElapsedTime;
@@ -194,7 +213,8 @@ public sealed partial class SableTickerProvider
         => await Apply(Time, context, false, ct) ? 1 : 0;
     public async Task UpdateCronTickerOccurrence(InternalFunctionContext context, CancellationToken ct = default)
     {
-        if (!await Apply(Occ, context, false, ct)) throw new InvalidOperationException("Lost cron lease.");
+        if (!await Apply(Occ, context, false, ct) && !(context.ReleaseLock && context.Status == TickerStatus.Idle))
+            throw new InvalidOperationException("Lost cron lease.");
     }
     private async Task UpdateBatch(string kind, Guid[] ids, InternalFunctionContext context, CancellationToken ct)
     {

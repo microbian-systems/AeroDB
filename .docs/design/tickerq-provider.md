@@ -1,9 +1,9 @@
 # AeroDB.TickerQ
 
-**Experimental persistence provider for stock TickerQ over Sable and SurrealDB.**
-The [library](../../src/AeroDB.TickerQ/AeroDB.TickerQ.csproj) supports independent
-time jobs and runtime cron definitions. It is excluded from packaging.
-No application has switched its scheduler.
+**Preview persistence provider for stock TickerQ over Sable and SurrealDB.**
+The [library](../../src/AeroDB.TickerQ/AeroDB.TickerQ.csproj) supports time jobs,
+dependent steps and runtime cron definitions. Local NuGet packaging is enabled.
+No application has switched its scheduler. Publication requires separate approval.
 
 ## Package boundary
 
@@ -66,7 +66,7 @@ services.UseSableTickerStore(initializedStore);
 ```
 
 The host owns store disposal. Increase the explicit epoch for changed
-startup inputs. Reconciliation validates singleton roots before activation.
+startup inputs. Reconciliation validates dependency graphs before activation.
 The job table stores indexed due times, lease expiries and unique schedule
 slots. Request bytes are stored independently of the serialized metadata.
 The epoch table holds the generation and checkpoint. Writes check the
@@ -79,6 +79,31 @@ job returns to idle. Running jobs follow the stale policy and restart
 budget. Use unique execution owner IDs and synchronized UTC clocks.
 Recovery can repeat an external action after a crash. Keep receipts and
 outbox semantics in the consuming workflow.
+
+## Operating the provider
+
+- Each worker publishes its own heartbeat. A cancellation request targets a
+  specific owner and acquisition token. TickerQ signals the local cancellation
+  token on that worker. The handler must observe it. A queued command alone
+  does not establish that an operation stopped.
+- A time job may have dependent children. A child uses its parent's terminal
+  result and the root's current lease. If the worker disappears after parent
+  completion, recovery closes unfinished steps as cancelled. Review those
+  steps before manually scheduling replacement work.
+- Use the TickerQ policy manager for policy validation. The store normalizes
+  policy names, checks versions and rejects deletion of referenced policies.
+  For bounded catch-up set `CatchUpMode = CronCatchUpMode.RunLatest`,
+  `MissedExecutionAction = MissedExecutionAction.Skip` and a positive
+  `MaximumLateness`. Retain occurrence history beyond this window.
+- Retention uses the status-specific cutoff and UTC execution time. A
+  chain stays intact if a step is still leased, lacks an execution time,
+  is newer than the cutoff or falls outside the configured status windows.
+  Cron cleanup removes occurrences and keeps definitions.
+- Execution log archives require explicit `PersistToDatabase` and a
+  `Redact` callback in `ConfigureExecutionLogs`. TickerQ applies the callback
+  before encoding. Use safe function and category names. Keep credentials
+  and user data out of logs and exceptions. Redacting log messages does
+  not sanitize arbitrary exception text stored in job metadata.
 
 ## Reproducing the tests
 
@@ -98,21 +123,62 @@ The script checks the existing namespace, database and marker table,
 then uses a random table prefix. It exercises two independent connections,
 stops its seed process while a synthetic lease is held, advances the test
 clock and explicitly invokes recovery in a new process. A real TickerQ
-host dispatches a separate persisted timer. Another host restart verifies
-the completed timer stays terminal. The script removes only its two
+host runs a dependent pair, processes a remote cancellation and catches
+up the latest missed cron slot. Another host restart checks for replay.
+The script removes only its two
 tables and verifies the original inventory in a `finally` block.
 
-## Limits of the prototype
+### Local NuGet verification
+
+Use a unique preview version for each build so a local cache cannot hide
+changes. Pack Sable and TickerQ with the same version. The example assumes
+normal Release build outputs and a local NuGet source for dependencies.
+
+```powershell
+$version = "0.0.0-local.$([DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))"
+$project = 'tests/AeroDB.TickerQ.Tests/AeroDB.TickerQ.Tests.csproj'
+$cache = (dotnet nuget locals global-packages --list) -replace '^global-packages: ', ''
+foreach ($name in 'AeroDB.Sable','AeroDB.TickerQ') {
+    dotnet pack "src/$name/$name.csproj" -c Release --no-build "-p:PackageVersion=$version" "-p:Version=$version"
+    if ($LASTEXITCODE) { throw "Failed to pack $name" }
+}
+try {
+    $mode = "-p:TickerQProviderTestVersion=$version"
+    dotnet restore $project $mode --source src/AeroDB.TickerQ/bin/Release --source src/AeroDB.Sable/bin/Release --source $cache
+    if ($LASTEXITCODE) { throw "Package restore failed" }
+    dotnet build $project -c Release $mode --no-restore
+    if ($LASTEXITCODE) { throw "Package build failed" }
+    dotnet tests/AeroDB.TickerQ.Tests/bin/Release/net11.0/AeroDB.TickerQ.Tests.dll --no-ansi --progress off
+    if ($LASTEXITCODE) { throw "Package tests failed" }
+} finally {
+    dotnet restore $project --source $cache
+}
+```
+
+Check the test assembly's `.deps.json` for package entries for both libraries.
+The Docker script tests the last compiled assembly. Pass `-SkipLoad` for a
+restart and capability check without the sustained 100-job workload.
+Build the test project normally again to return to project outputs.
+
+## Scope and production qualification
 
 The epoch fence can cause contention between unrelated writes within a
-partition. Dashboard predicates and pagination materialize one category
-in memory. Ten paired claims are a correctness check. Sustained throughput,
-large backlogs and clock skew still need production-scale qualification.
-Do not enable the provider for chains, automatic epochs, declarative seeds,
-result publication, cron catch-up, cluster administration, retention,
-execution log tails or schedule policies.
+partition. The provider serializes local lease mutations and retries only
+known transaction conflicts. Dashboard predicates and pagination materialize one category
+in memory. A 100-job probe measures pairs of competing claims followed by
+start and completion, one pair at a time. It does not measure maximum
+throughput. On the local Docker pilot the 100-job run took 30.44 seconds
+with a paired acquisition p95 of 164.22 ms. This includes client and
+database round trips. Measure a representative workload with production hardware
+and data before choosing node counts. Large backlogs, long soaks, abrupt
+network loss during commit and clock skew still need qualification.
+Use a newly provisioned provider schema. Existing experimental tables
+need an explicit migration before these new indexes and fields are used.
+Unsupported features include automatic epochs, declarative seeds, recurring
+chains, in-progress branch groups, graph replacement, on-demand chain
+retry and parent-result publication.
 
-## Implementation and verification order
+## Verification checklist
 
 1. **External consumer proof.** Implement the public
    [persistence contract](https://github.com/Arcenox-co/TickerQ/blob/46a85a06e509b5d757da05b76e116e8492594612/src/TickerQ.Utilities/Interfaces/ITickerPersistenceProvider.cs)

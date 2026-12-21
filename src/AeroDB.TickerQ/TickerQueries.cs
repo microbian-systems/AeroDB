@@ -12,7 +12,10 @@ public sealed partial class SableTickerProvider
             throw new ArgumentException("Foreign scheduler partition.");
     }
 
-    private async Task<int> Put<T>(T[] jobs, bool replace, CancellationToken ct) where T : class
+    private Task<int> Put<T>(T[] jobs, bool replace, CancellationToken ct) where T : class =>
+        OnConflict(() => TryPut(jobs, replace, ct), ct);
+
+    private async Task<int> TryPut<T>(T[] jobs, bool replace, CancellationToken ct) where T : class
     {
         ct.ThrowIfCancellationRequested();
         if (jobs.Length == 0) return 0;
@@ -34,6 +37,10 @@ public sealed partial class SableTickerProvider
                 throw new ArgumentException("Repeated ticker ID or schedule slot.");
             var old = await Find(s, row.JobKey, ct);
             if (replace != (old != null)) continue;
+            if (row.PolicyKey.Length != 0 && await GetSchedulePolicyByNameAsync(State(row)["SchedulePolicyName"]!.GetValue<string>(), ct) == null)
+                throw new InvalidOperationException("Missing schedule policy.");
+            if (job is TimeTickerEntity tree && row.HasChildren && !replace)
+                await InsertChildren(s, tree, keys, ct);
             if (job is Occurrence occurrence)
             {
                 if (await Current(s, occurrence, ct) == null)
@@ -43,6 +50,8 @@ public sealed partial class SableTickerProvider
             if (old == null) s.Insert(row);
             else
             {
+                if (old.RootKey.Length != 0 || old.HasChildren || row.HasChildren)
+                    throw new NotSupportedException("Replacing a dependency graph requires a separate operation.");
                 if (row.Category == Time && old.JobStatus != (int)TickerStatus.Idle)
                     throw new InvalidOperationException("Only idle time jobs can be edited.");
                 var state = State(row);
@@ -75,7 +84,10 @@ public sealed partial class SableTickerProvider
                 s.Delete(occurrence);
     }
 
-    private async Task<int> Remove(string kind, Guid[] ids, CancellationToken ct)
+    private Task<int> Remove(string kind, Guid[] ids, CancellationToken ct) =>
+        OnConflict(() => TryRemove(kind, ids, ct), ct);
+
+    private async Task<int> TryRemove(string kind, Guid[] ids, CancellationToken ct)
     {
         await using var s = await _store.LightweightSessionAsync(ct);
         await Fence(s, ct);
@@ -84,8 +96,14 @@ public sealed partial class SableTickerProvider
         {
             var row = await Find(s, Key(kind, id), ct);
             if (row == null) continue;
-            if (row.JobStatus is (int)TickerStatus.Queued or (int)TickerStatus.InProgress)
+            if (row.RootKey.Length != 0 || row.LeaseTicks != 0 || row.JobStatus is (int)TickerStatus.Queued or (int)TickerStatus.InProgress)
                 throw new InvalidOperationException("Cannot remove a leased job.");
+            if (kind == Time && row.HasChildren)
+            {
+                if (Read<TimeTickerEntity>(row, _partition).DeleteBehavior == ChainDeleteBehavior.Restrict)
+                    throw new InvalidOperationException("Dependency removal is restricted.");
+                foreach (var child in await Children(s, row.JobKey, ct)) s.Delete(child);
+            }
             if (kind == Cron) await ClearOccurrences(s, row.JobKey, true, ct);
             s.Delete(row);
             count++;
@@ -98,6 +116,7 @@ public sealed partial class SableTickerProvider
     {
         await using var s = await _store.QuerySessionAsync(ct);
         var row = await Find(s, Key(kind, id), ct);
+        if (kind == Time && row != null) return (T)(object)await Hydrate(row, ct);
         return row == null ? null! : Read<T>(row, _partition);
     }
 

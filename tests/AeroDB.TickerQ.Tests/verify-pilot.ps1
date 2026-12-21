@@ -1,7 +1,7 @@
 # Exercise only the existing ContractorAI persistence probe. Do not create a
 # namespace/database, contact an external host, or use application permissions.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$LicensePath,
+param([Parameter(Mandatory)][string]$LicensePath, [switch]$SkipLoad,
       [Parameter(Mandatory)][switch]$UsePilotProbe,
       [ValidateSet('Debug','Release')][string]$Configuration='Release')
 $ErrorActionPreference='Stop'
@@ -49,6 +49,7 @@ function Invoke-TickerPhase([string]$phase) {
     }
     $info.Environment['AERODB_TICKERQ_PROBE']=$suffix
     $info.Environment['AERODB_TICKERQ_PHASE']=$phase
+    $info.Environment['AERODB_TICKERQ_LOAD']=if ($SkipLoad) { 'off' } else { 'on' }
     $info.Environment['AERODB_TICKERQ_LICENSE']=$license
     $process=[Diagnostics.Process]::Start($info)
     try {
@@ -58,12 +59,14 @@ function Invoke-TickerPhase([string]$phase) {
         $process.StandardInput.Close()
         $log=[Text.StringBuilder]::new()
         $timer=[Diagnostics.Stopwatch]::StartNew()
-        while ($timer.Elapsed.TotalSeconds -lt 65) {
+        while ($timer.Elapsed.TotalSeconds -lt 180) {
             $next=$process.StandardOutput.ReadLineAsync()
-            if (!$next.Wait([TimeSpan]::FromSeconds(60))) { break }
+            if (!$next.Wait([TimeSpan]::FromSeconds(150))) { break }
             $line=$next.Result
             if ($null -eq $line) { break }
             $null=$log.AppendLine($line)
+            if ($line -cmatch '^TQ occurrence [a-zA-Z]+ offsetMinutes=[0-9.,-]+$') { Write-Output $line }
+            if ($line -cmatch '^TQ load jobs=\d+ seconds=[0-9.]+ p95_ms=[0-9.]+ jobs_per_second=[0-9.]+$') { Write-Output $line }
             if ($line -cmatch '^TQ paired claims n=10 p50=[0-9.]+ms max=[0-9.]+ms$') { Write-Output $line }
             if ($phase -eq 'seed' -and $line -ceq 'TQ ready') {
                 $process.Kill()

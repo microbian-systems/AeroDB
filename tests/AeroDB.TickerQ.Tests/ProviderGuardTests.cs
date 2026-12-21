@@ -12,6 +12,58 @@ namespace AeroDB.TickerQ.Tests;
 
 public partial class ProviderTests
 {
+    private sealed class FailAfterCommit : DocumentSessionListenerBase
+    {
+        public bool Armed { get; set; }
+        public int Failures { get; private set; }
+        public override Task AfterCommitAsync(IDocumentSession session, IChangeSet changes, CancellationToken ct)
+        {
+            if (!Armed) return Task.CompletedTask;
+            Failures++;
+            throw new TimeoutException("Synthetic post-commit callback timeout.");
+        }
+    }
+
+    [Test]
+    public async Task AcknowledgedSaveWithCallbackFailureIsNotRetried()
+    {
+        var listener = new FailAfterCommit();
+        await using var store = await Embedded(listener);
+        var clock = new Clock();
+        var p = Node(store, clock);
+        await Activate(p);
+        var job = Job(clock);
+        await p.AddTimeTickers([job]);
+        listener.Armed = true;
+        await Should.ThrowAsync<PostCommitCallbackException>(() => p.AcquireImmediateTimeTickersAsync([job.Id]));
+        listener.Failures.ShouldBe(1);
+        listener.Armed = false;
+        var next = Node(store, clock, "next");
+        (await next.AcquireImmediateTimeTickersAsync([job.Id])).ShouldBeEmpty();
+        (await next.GetTimeTickerById(job.Id)).Status.ShouldBe(TickerStatus.Queued);
+        clock.UtcNow = clock.UtcNow.AddSeconds(31);
+        (await next.RecoverStaleTickers(1)).RestartedTimeTickers.ShouldBe(1);
+    }
+
+    [Test]
+    public async Task SchedulerFaultReleasesOnlyCurrentQueuedGeneration()
+    {
+        await using var store = await Embedded();
+        var clock = new Clock();
+        var p = Node(store, clock);
+        await Activate(p);
+        var job = Job(clock);
+        await p.AddTimeTickers([job]);
+        var first = (await p.AcquireImmediateTimeTickersAsync([job.Id])).Single();
+        var release = new InternalFunctionContext { TickerId = job.Id, Type = TickerType.TimeTicker,
+            AcquisitionToken = first.AcquisitionToken, ReleaseLock = true };
+        release.SetProperty(x => x.Status, TickerStatus.Idle);
+        (await p.UpdateTimeTicker(release)).ShouldBe(1);
+        var second = (await p.AcquireImmediateTimeTickersAsync([job.Id])).Single();
+        (await p.UpdateTimeTicker(release)).ShouldBe(0);
+        (await p.GetTimeTickerById(job.Id)).AcquisitionToken.ShouldBe(second.AcquisitionToken);
+    }
+
     [Test]
     public async Task DuplicateCronSlotRollsBackBatch()
     {

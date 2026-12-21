@@ -9,7 +9,8 @@
     <WarningsAsErrors>$(WarningsAsErrors);SYSLIB1038;SYSLIB1030</WarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../../src/AeroDB.TickerQ/AeroDB.TickerQ.csproj" />
+    <ProjectReference Condition="'$(TickerQProviderTestVersion)' == ''" Include="../../src/AeroDB.TickerQ/AeroDB.TickerQ.csproj" />
+    <PackageReference Condition="'$(TickerQProviderTestVersion)' != ''" Include="AeroDB.TickerQ" />
     <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="SurrealDb.Embedded.InMemory" />
     <PackageReference Include="TickerQ" />

@@ -73,7 +73,7 @@ public sealed partial class SableTickerProvider
                 row = Create(_partition, requested, Now);
             }
         }
-        if (row == null || row.JobStatus != (int)TickerStatus.Idle ||
+        if (row == null || row.RootKey.Length != 0 || row.JobStatus != (int)TickerStatus.Idle ||
             (due.HasValue && row.DueTicks != due) || (immediate && row.DueTicks > Now.Ticks)) return null;
         var state = State(row);
         if (updated.HasValue && state["UpdatedAt"]?.GetValue<DateTime>() != updated.Value) return null;
@@ -91,7 +91,9 @@ public sealed partial class SableTickerProvider
         state["Status"] = (int)TickerStatus.Queued;
         state["LockHolder"] = _owner;
         state["LockedAt"] = now;
-        state["AcquisitionToken"] = Guid.NewGuid();
+        var token = Guid.NewGuid();
+        state["AcquisitionToken"] = token;
+        if (row.HasChildren) state["ChainGeneration"] = token;
         state["LeaseUntil"] = new DateTime(Math.Max(now.Ticks, row.DueTicks), DateTimeKind.Utc).Add(_lease);
         Save(row, state, now);
         if (inserting) s.Insert(row);
@@ -108,7 +110,7 @@ public sealed partial class SableTickerProvider
             CheckPartition(candidate.ApplicationNamespaceKey);
             if (candidate.ExecutionTime is not { } due) continue;
             var row = await Acquire(Time, candidate.Id, due.Ticks, null, false, ct, candidate.UpdatedAt);
-            if (row != null) yield return Read<TimeTickerEntity>(row, _partition);
+            if (row != null) yield return await Hydrate(row, ct);
         }
     }
 
@@ -147,7 +149,7 @@ public sealed partial class SableTickerProvider
         {
             if (acquired.Count >= _batch) break;
             var row = await Acquire(Time, id, null, null, true, ct);
-            if (row != null) acquired.Add(Read<TimeTickerEntity>(row, _partition));
+            if (row != null) acquired.Add(await Hydrate(row, ct));
         }
         return acquired.ToArray();
     }
