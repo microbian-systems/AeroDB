@@ -310,9 +310,7 @@ public class ViewRawAndAggregateTests
                 .GroupBy(x => x.Category))
             .ToListAsync();
 
-        results.ShouldNotBeNull();
-        // Results may be empty if deserialization fails silently, but the query should execute
-        // without throwing
+        results.Count.ShouldBe(2);
     }
 
     [Test]
@@ -366,7 +364,7 @@ public class ViewRawAndAggregateTests
 
         // Define a view with RawView
         var view = new ViewDefinition<RawViewOrder>("raw_test_view")
-            .RawView("SELECT product, amount FROM raw_view_order WHERE amount > 50");
+            .RawView("SELECT id, product, amount FROM raw_view_order WHERE amount > 50");
 
         await schemaManager.EnsureViewAsync(surrealSession, view);
 
@@ -400,8 +398,9 @@ public class ViewRawAndAggregateTests
             o.Namespace = "test";
             o.Database = "test";
 
+            o.Schema.For<RawViewOrder>();
             o.Views.For<RawViewOrder>("raw_view_from_store")
-                .RawView("SELECT count() AS cnt FROM raw_view_order");
+                .RawView("SELECT count() AS cnt FROM raw_view_order GROUP ALL");
         });
 
         await store.InitializeAsync();
@@ -409,5 +408,7 @@ public class ViewRawAndAggregateTests
         var surrealSession = ((InternalSessionBase)await store.OpenSessionAsync(new SessionOptions { Tracking = DocumentTracking.None })).Session;
         var infoResponse = await surrealSession.RawQuery("INFO FOR TABLE raw_view_from_store;");
         infoResponse.HasErrors.ShouldBeFalse();
+        var rows = await surrealSession.RawQuery("SELECT * FROM raw_view_from_store;");
+        rows.EnsureAllOks();
     }
 }

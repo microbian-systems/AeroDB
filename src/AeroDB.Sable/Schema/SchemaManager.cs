@@ -650,14 +650,16 @@ public class SchemaManager
         {
             var dropSurql = $"DEFINE TABLE IF NOT EXISTS {viewName} DROP;";
             _logger.LogDebug("View (DROP) SurrealQL: {Surql}", dropSurql);
-            await session.RawQuery(dropSurql, null, ct).ConfigureAwait(false);
+            await ExecuteDocumentSchemaDefinitionAsync(
+                session, dropSurql, $"define dropped view '{viewName}'", ct).ConfigureAwait(false);
             return;
         }
 
         var selectSurql = view.BuildSelectSurql();
         var surql = $"DEFINE TABLE IF NOT EXISTS {viewName} AS {selectSurql};";
         _logger.LogDebug("View SurrealQL: {Surql}", surql);
-        await session.RawQuery(surql, null, ct).ConfigureAwait(false);
+        await ExecuteDocumentSchemaDefinitionAsync(
+            session, surql, $"define view '{viewName}'", ct).ConfigureAwait(false);
     }
 
     /// <summary>
