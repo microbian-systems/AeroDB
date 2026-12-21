@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Allow one Sable save to check and increment a source document's version while storing a different document of the same type with a stable, positive long ID. Overlapping and ambiguous writes remain blocked.
+
 ## 0.0.10-alpha.1 (planned)
 
 - Add AeroDB.TickerQ as the tenth package, with Sable-backed scheduling, restart recovery and cancellation. The provider remains a preview.
