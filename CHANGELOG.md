@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+## 0.0.10-alpha.1 (planned)
+
+- Add AeroDB.TickerQ as the tenth package, with Sable-backed scheduling, restart recovery and cancellation. The provider remains a preview.
+- The release inventory is [build/release-packages.txt](build/release-packages.txt). Run the pack script, online package preflight and test the packaged provider with `./build/Test-TickerQPackage.ps1 -Version 0.0.10-alpha.1`. The licensed and live server checks require their own environment.
+- Release from a clean, tested commit on main only. If publication stops after any upload, reconcile accepted packages and symbols and issue a new version for the entire set.
+
+## 0.0.9.8-alpha.1
+
+- Published nine packages including Sable compiler assets.
+
 ## 0.0.7-alpha (2025-06-26)
 
 ### Entity Types as First-Class Citizens

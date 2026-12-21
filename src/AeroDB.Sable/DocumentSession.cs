@@ -1834,6 +1834,12 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         {
             await transaction.Commit(ct).ConfigureAwait(false);
         }
+        catch (SurrealDb.Net.Exceptions.Rpc.SurrealDbQueryException rejection) when (
+            rejection.Message.EndsWith("Transaction conflict: Transaction write conflict. This transaction can be retried",
+                StringComparison.Ordinal))
+        {
+            throw new RejectedWriteConflict();
+        }
         catch (Exception exception) when (exception is OperationCanceledException or TimeoutException
             or System.IO.IOException or System.Net.Http.HttpRequestException
             or System.Net.WebSockets.WebSocketException)
@@ -2718,6 +2724,10 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
 
         // Server error details can echo ordinary document values as well as encrypted
         // envelopes. Do not copy those details into exceptions that callers may log.
+        if (!redactDetails && response.Count == 1 && response[0] is SurrealDbErrorResult { Details: { } details }
+            && details.Contains("index `", StringComparison.OrdinalIgnoreCase)
+            && details.Contains("already contains", StringComparison.OrdinalIgnoreCase))
+            throw new RejectedWriteConflict();
         throw new InvalidOperationException(redactDetails
             ? "SurrealDB rejected an encrypted write; details were redacted."
             : "SurrealDB rejected a write; details were redacted.");

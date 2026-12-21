@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Preview TickerQ 11.6 persistence provider with Sable-backed schedules, execution leases and restart recovery for SurrealDB.</Description>
+    <PackageId>AeroDB.TickerQ</PackageId>
+    <PackageTags>tickerq surrealdb sable scheduling</PackageTags>
+    <PackageReadmeFile>tickerq-provider.md</PackageReadmeFile>
+    <IsPackable>true</IsPackable>
+    <WarningsAsErrors>$(WarningsAsErrors);SYSLIB1030;SYSLIB1038</WarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../.docs/design/tickerq-provider.md" Pack="true" PackagePath="/" />
+    <ProjectReference Include="../AeroDB.Sable/AeroDB.Sable.csproj" />
+    <ProjectReference Include="../AeroDB.SourceGenerators/AeroDB.SourceGenerators.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <PackageReference Include="TickerQ.Utilities" />
+    <PackageReference Include="FluentValidation" />
+  </ItemGroup>
+</Project>

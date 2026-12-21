@@ -5,7 +5,7 @@ on:
     tags: ['v*']
 
 concurrency:
-  group: nuget-release-${{ github.ref }}
+  group: nuget-release
   cancel-in-progress: false
 
 jobs:
@@ -27,10 +27,11 @@ jobs:
         shell: pwsh
         run: |
           $version = ./build/Get-ReleaseVersion.ps1 -Tag $env:GITHUB_REF_NAME
-          git merge-base --is-ancestor HEAD refs/remotes/origin/main
-          if ($LASTEXITCODE -ne 0) { throw 'Only commits on main can be published.' }
+          ./build/Check-Version.ps1 -Tag $env:GITHUB_REF_NAME
           if (!$version.VersionSuffix) { $version.Stable = $true }
           ./build/nuget-pack.ps1 @version
+          ./build/Test-Packages.ps1
+          ./build/Test-TickerQPackage.ps1 -Version $env:GITHUB_REF_NAME.Substring(1)
       - name: NuGet login (OIDC)
         uses: NuGet/login@v1
         id: login

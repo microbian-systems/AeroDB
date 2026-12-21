@@ -1,0 +1,46 @@
+name: Validate release version
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Check version policy and calculate preview
+        shell: pwsh
+        id: preview
+        run: |
+          ./build/test-release-version.ps1
+          ./build/Check-Version.ps1 -Preview
+      - name: Verify evaluated project version
+        shell: pwsh
+        env:
+          PREVIEW_VERSION: ${{ steps.preview.outputs.version }}
+        run: |
+          $project = 'src/AeroDB.Sable/AeroDB.Sable.csproj'
+          $version = dotnet msbuild $project -nologo -getProperty:Version "-p:VersionSuffix=$($env:PREVIEW_VERSION.Split('-',2)[1])"
+          if ($LASTEXITCODE -or $version -cne $env:PREVIEW_VERSION) { throw "Version mismatch for $project ($version)" }
+          "Preview $version from $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
+      - name: Pack and validate preview without publishing
+        shell: pwsh
+        env:
+          PREVIEW_VERSION: ${{ steps.preview.outputs.version }}
+        run: |
+          ./build/nuget-pack.ps1 -VersionSuffix $env:PREVIEW_VERSION.Split('-',2)[1]
+          ./build/Test-Packages.ps1 -Version $env:PREVIEW_VERSION -Offline
+          ./build/Test-TickerQPackage.ps1 -Version $env:PREVIEW_VERSION
