@@ -50,10 +50,10 @@ AeroDB is in active alpha development. The core document store, session manageme
 |---------|---------|
 | [GitHub Issues](https://github.com/microbian-systems/AeroDB/issues) | Bug reports, feature requests |
 | [GitHub Discussions](https://github.com/microbian-systems/AeroDB/discussions) | Q&A, ideas, show & tell |
-| [Contributing Guide](/docs/contributing) | How to build, test, and submit PRs |
+| [Contributing Guide](https://github.com/microbian-systems/AeroDB/blob/main/CONTRIBUTING.md) | How to build, test, and submit PRs |
 | [Code of Conduct](https://github.com/microbian-systems/AeroDB/blob/main/CODE_OF_CONDUCT.md) | Community standards |
 
-Contributions are warmly welcomed — whether it's fixing a typo in the docs, adding a missing LINQ operator, or proposing a new feature. See the [Contributing Guide](/docs/contributing) to get started.
+Contributions are warmly welcomed — whether it's fixing a typo in the docs, adding a missing LINQ operator, or proposing a new feature. See the [Contributing Guide](https://github.com/microbian-systems/AeroDB/blob/main/CONTRIBUTING.md) to get started.
 
 ---
 

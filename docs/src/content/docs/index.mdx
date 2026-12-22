@@ -5,7 +5,7 @@ hero:
   tagline: Modern .NET document database with event sourcing, built on SurrealDB
   actions:
     - text: Get Started
-      link: /getting-started/installation/
+      link: /AeroDB/getting-started/installation/
       icon: right-arrow
       variant: primary
     - text: View on GitHub
@@ -14,7 +14,7 @@ hero:
       variant: secondary
 ---
 
-import { Card, CardGrid } from '@astrojs/starlight/components';
+import { LinkCard, CardGrid } from '@astrojs/starlight/components';
 
 ## Why AeroDB?
 
@@ -23,22 +23,10 @@ AeroDB is a high-performance document database for .NET that combines the simpli
 > **Requires SurrealDB 3.1 or later.** AeroDB targets SurrealDB 3.1+ features and is not compatible with SurrealDB 2.x. Install a local instance, connect to a remote server, or use [SurrealDB Cloud](https://surrealdb.com/cloud).
 
 <CardGrid>
-  <Card title="Document Store" icon="document" href="/guides/crud/">
-    Store and query .NET objects as documents with automatic schema management.
-  </Card>
-  <Card title="Event Sourcing" icon="puzzle" href="/guides/event-sourcing/">
-    Append-only event storage with powerful projections and async daemon.
-  </Card>
-  <Card title="LINQ Queries" icon="search" href="/guides/linq/">
-    Write type-safe queries using LINQ, translated to optimized SurrealQL.
-  </Card>
-  <Card title="Live Queries" icon="live" href="/guides/live-queries/">
-    Subscribe to real-time data changes with minimal overhead.
-  </Card>
-  <Card title="ASP.NET Identity" icon="user" href="/integrations/aspnet-identity/">
-    Drop-in user/role store for ASP.NET Core Identity with passkey support.
-  </Card>
-  <Card title="Wolverine" icon="envelope" href="/integrations/wolverine/">
-    Reliable messaging and message persistence via Wolverine transport.
-  </Card>
+  <LinkCard title="Document Store" href="/AeroDB/guides/crud/" description="Store and query .NET objects as documents with automatic schema management." />
+  <LinkCard title="Event Sourcing" href="/AeroDB/guides/event-sourcing/" description="Append-only event storage with powerful projections and async daemon." />
+  <LinkCard title="LINQ Queries" href="/AeroDB/guides/linq/" description="Write type-safe queries using LINQ, translated to optimized SurrealQL." />
+  <LinkCard title="Live Queries" href="/AeroDB/guides/live-queries/" description="Subscribe to real-time data changes with minimal overhead." />
+  <LinkCard title="ASP.NET Identity" href="/AeroDB/integrations/aspnet-identity/" description="Drop-in user/role store for ASP.NET Core Identity with passkey support." />
+  <LinkCard title="Wolverine" href="/AeroDB/integrations/wolverine/" description="Reliable messaging and message persistence via Wolverine transport." />
 </CardGrid>

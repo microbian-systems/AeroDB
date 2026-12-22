@@ -102,5 +102,5 @@ builder.Services.Configure<IdentityOptions>(options =>
 
 ## See Also
 
-- [Getting Started](/docs/getting-started)
-- [Configuration](/docs/configuration)
+- [Getting Started](/AeroDB/getting-started/installation/)
+- [Configuration](/AeroDB/getting-started/configuration/)

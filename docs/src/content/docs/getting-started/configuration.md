@@ -718,8 +718,8 @@ await store.InitializeAsync();
 
 ## See Also
 
-- [Quick Start](/docs/getting-started/quick-start)
-- [Document Schema](/docs/schema/overview)
-- [Multi-Tenancy](/docs/multi-tenancy/overview)
-- [Event Sourcing](/docs/events/overview)
-- [LINQ Querying](/docs/querying/linq)
+- [Quick Start](/AeroDB/getting-started/quick-start/)
+- [Document Schema](/AeroDB/concepts/schemas/)
+- [Multi-Tenancy](/AeroDB/concepts/multi-tenancy/)
+- [Event Sourcing](/AeroDB/guides/event-sourcing/)
+- [LINQ Querying](/AeroDB/guides/linq/)

@@ -233,7 +233,7 @@ catch (ConcurrencyException ex)
 
 ## SurrealDB Relationship Paradigm
 
-Full SurrealDB relationship support — including `RELATE` statements, graph edges, and `->edge<-` traversal — is managed through the graph API. See the [Graphs](/docs/graphs) documentation for:
+Full SurrealDB relationship support — including `RELATE` statements, graph edges, and `->edge<-` traversal — is managed through the graph API. See the [Graphs](/AeroDB/graphs/) documentation for:
 
 - Defining edge tables with `Schema.For<T>().Edge()`
 - Creating relationships with `session.RelateAsync()`

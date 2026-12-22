@@ -3,15 +3,23 @@ name: Build & Deploy Docs
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/docs.yml'
+      - 'docfx/**'
+      - 'docs/**'
+      - 'dotnet-tools.json'
+      - 'tools/*docs*'
+      - 'tools/gen-llms-full.cs'
+      - 'src/**'
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: pages
+  group: docs-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -19,8 +27,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
@@ -30,41 +36,45 @@ jobs:
 
       - name: Restore & Build (Release with XML docs)
         run: |
-          dotnet restore
-          dotnet build -c Release
+          dotnet tool restore
+          dotnet restore src/AeroDB.slnx
+          dotnet build src/AeroDB.slnx -c Release --no-restore -p:CopyLocalLockFileAssemblies=true
 
       - name: Generate API Docs (DocFX)
-        run: dotnet docfx docfx/docfx.json
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: latest
+        run: dotnet tool run docfx -- docfx/docfx.json
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: docs/pnpm-lock.yaml
+          node-version: 24
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
 
       - name: Install Starlight dependencies
         working-directory: docs
-        run: pnpm install --frozen-lockfile
+        run: npm ci
 
       - name: Build Starlight site
         working-directory: docs
-        run: pnpm run build
+        run: npm run build
 
       - name: Generate AI docs (llms-full.txt)
-        run: dotnet run tools/gen-llms-full.cs --split --out-dir docs/dist
+        run: dotnet run --file tools/gen-llms-full.cs -- --split --out-dir docs/dist
+
+      - name: Check published site contents
+        run: node tools/verify-docs.mjs
 
       - name: Upload artifact
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v3
         with:
           path: docs/dist
 
   deploy:
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    permissions:
+      pages: write
+      id-token: write
     needs: build
     runs-on: ubuntu-latest
     environment:

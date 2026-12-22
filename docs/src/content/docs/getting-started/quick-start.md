@@ -223,10 +223,10 @@ AeroDB handles user and role storage, claims, tokens, logins, and passkeys throu
 
 ## Next Steps
 
-- **[Configuration](/docs/getting-started/configuration)** — deep dive into all connection, schema, and store options
-- **[Installation](/docs/getting-started/installation)** — package reference and version requirements
-- **[Document Schema](/docs/schema/overview)** — identity, indexes, analyzers, and schema modes
-- **[Multi-Tenancy](/docs/multi-tenancy/overview)** — conjoined and database-per-tenant strategies
-- **[Event Sourcing](/docs/events/overview)** — event store, projections, and subscriptions
-- **[LINQ Querying](/docs/querying/linq)** — full LINQ provider reference
-- **[Examples](/docs/examples)** — end-to-end application examples
+- **[Configuration](/AeroDB/getting-started/configuration/)** — deep dive into all connection, schema, and store options
+- **[Installation](/AeroDB/getting-started/installation/)** — package reference and version requirements
+- **[Document Schema](/AeroDB/concepts/schemas/)** — identity, indexes, analyzers, and schema modes
+- **[Multi-Tenancy](/AeroDB/concepts/multi-tenancy/)** — conjoined and database-per-tenant strategies
+- **[Event Sourcing](/AeroDB/guides/event-sourcing/)** — event store, projections, and subscriptions
+- **[LINQ Querying](/AeroDB/guides/linq/)** — full LINQ provider reference
+- **[Examples](/AeroDB/examples/overview/)** — end-to-end application examples

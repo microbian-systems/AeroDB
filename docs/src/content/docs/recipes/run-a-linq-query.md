@@ -51,5 +51,5 @@ var page = await session.Query<User>()
 
 ## See Also
 
-- [Querying](/guides/querying/)
-- [Example: Querying](/examples/querying/)
+- [Querying](/AeroDB/guides/querying/)
+- [Example: Querying](/AeroDB/examples/querying/)

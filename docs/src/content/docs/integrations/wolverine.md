@@ -138,5 +138,5 @@ builder.Host.UseWolverine(opts =>
 
 ## See Also
 
-- [ASP.NET Identity](/docs/integrations/aspnet-identity)
-- [Health Checks](/docs/integrations/health-checks)
+- [ASP.NET Identity](/AeroDB/integrations/aspnet-identity/)
+- [Health Checks](/AeroDB/integrations/health-checks/)

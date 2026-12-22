@@ -3,11 +3,12 @@ import starlight from '@astrojs/starlight';
 // import starlightVersions from 'starlight-versions';
 
 export default defineConfig({
-  site: 'https://docs.aerodb.io',
-  base: '/',
+  site: 'https://microbian-systems.github.io',
+  base: '/AeroDB/',
   integrations: [
     starlight({
-      title: 'AeroDB v0.0.8.1-alpha',
+      title: 'AeroDB',
+      favicon: '/favicon.png',
       logo: {
         src: './src/assets/logo.png',
         alt: 'AeroDB',
@@ -115,8 +116,7 @@ export default defineConfig({
         },
         {
           label: 'API Reference',
-          collapsed: true,
-          items: [{ autogenerate: { directory: 'api' } }],
+          link: '/api/',
         },
         { label: 'FAQ', slug: 'faq' },
         { label: 'Roadmap', slug: 'roadmap' },

@@ -51,5 +51,5 @@ var store = DocumentStore.For(cfg =>
 
 ## See Also
 
-- [Full-Text Search](/examples/fulltext-search/)
-- [API: SchemaOptions](/api/AeroDB.SchemaOptions)
+- [Full-Text Search](/AeroDB/examples/fulltext-search/)
+- [API: SchemaOptions](/AeroDB/api/generated/AeroDB.Sable.SchemaOptions.html)

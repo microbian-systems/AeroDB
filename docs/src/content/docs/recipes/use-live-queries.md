@@ -80,6 +80,6 @@ sub.Dispose();
 
 ## See Also
 
-- [Live Queries](/guides/live-queries/)
-- [Example: Live Queries](/examples/live-queries/)
-- [API: ILiveQuerySession](/api/AeroDB.LiveQuery.ILiveQuerySession)
+- [Live Queries](/AeroDB/guides/live-queries/)
+- [Example: Live Queries](/AeroDB/examples/live-queries/)
+- [API: ILiveQuerySession](/AeroDB/api/generated/AeroDB.Sable.LiveQuery.ILiveQuerySession.html)
