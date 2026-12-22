@@ -82,7 +82,7 @@ public sealed class DocumentStoreInitializationTests
         parent.ForkSession(Arg.Any<CancellationToken>()).Returns(Task.FromResult(child));
         child.Use(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).Returns(Task.CompletedTask);
 
-        await using var store = new DocumentStore(new StoreOptions { Token = "configured-token" });
+        await using var store = new DocumentStore(new StoreOptions());
 
         await using var session = await store.CreateAuthenticatedSessionAsync(client, "app", "cms");
 
@@ -133,16 +133,129 @@ public sealed class DocumentStoreInitializationTests
     }
 
     [Test]
-    public async Task Token_only_child_session_creation_fails_closed_before_creating_an_anonymous_session()
+    public async Task Explicit_token_authenticates_a_new_child_before_selecting_database()
     {
         var client = Substitute.For<ISurrealDbClient>();
+        var child = Substitute.For<ISurrealDbSession>();
+        using var cancellation = new CancellationTokenSource();
+        var ct = cancellation.Token;
+        client.CreateSession(ct).Returns(Task.FromResult(child));
+        await using var store = new DocumentStore(new StoreOptions { Token = "configured-token" });
+
+        await using var result = await store.CreateAuthenticatedSessionAsync(client, "app", "cms", ct);
+
+        result.ShouldBeSameAs(child);
+        Received.InOrder(() =>
+        {
+            child.Authenticate(Arg.Is<Tokens>(t => t.Access == "configured-token" && t.Refresh == null), ct);
+            child.Use("app", "cms", ct);
+        });
+        await child.DidNotReceive().SignIn(Arg.Any<RootAuth>(), Arg.Any<CancellationToken>());
+    }
+
+    [Test]
+    public async Task Rejected_token_cannot_inherit_a_parent_session_or_expose_the_credential()
+    {
+        var client = Substitute.For<ISurrealDbClient, ISurrealDbSession>();
+        var child = Substitute.For<ISurrealDbSession>();
+        client.CreateSession(Arg.Any<CancellationToken>()).Returns(Task.FromResult(child));
+        child.Authenticate(Arg.Any<Tokens>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromException(new InvalidOperationException("configured-token")));
         await using var store = new DocumentStore(new StoreOptions { Token = "configured-token" });
 
         var exception = await Should.ThrowAsync<InvalidOperationException>(
             () => store.CreateAuthenticatedSessionAsync(client, "app", "cms"));
 
-        exception.Message.ShouldContain("Token-authenticated child sessions");
+        exception.ToString().ShouldNotContain("configured-token");
+        await ((ISurrealDbSession)client).DidNotReceive().ForkSession(Arg.Any<CancellationToken>());
+        await child.DidNotReceive().Use(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        await child.Received(1).DisposeAsync();
+    }
+
+    [Test]
+    public async Task Token_and_root_credentials_are_rejected_before_connecting()
+    {
+        var client = Substitute.For<ISurrealDbClient>();
+        await using var store = new DocumentStore(new StoreOptions
+        {
+            ClientFactory = () => client, Token = "configured-token", Username = "root", Password = "password"
+        });
+        await Should.ThrowAsync<InvalidOperationException>(() => store.InitializeAsync());
+        await client.DidNotReceive().Connect(Arg.Any<CancellationToken>());
         await client.DidNotReceive().CreateSession(Arg.Any<CancellationToken>());
+    }
+
+    [Test]
+    public async Task Cancelling_bearer_authentication_disposes_the_child_and_preserves_cancellation()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var ct = cancellation.Token;
+        var client = Substitute.For<ISurrealDbClient>();
+        var child = Substitute.For<ISurrealDbSession>();
+        client.CreateSession(ct).Returns(Task.FromResult(child));
+        child.Authenticate(Arg.Any<Tokens>(), ct).Returns(_ =>
+        {
+            cancellation.Cancel();
+            return Task.FromException(new OperationCanceledException("configured-token", ct));
+        });
+        await using var store = new DocumentStore(new StoreOptions { Token = "configured-token" });
+
+        var failure = await Should.ThrowAsync<OperationCanceledException>(
+            () => store.CreateAuthenticatedSessionAsync(client, "app", "cms", ct));
+
+        failure.CancellationToken.ShouldBe(ct);
+        failure.ToString().ShouldNotContain("configured-token");
+        await child.Received(1).DisposeAsync();
+        await child.DidNotReceive().Use(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Test]
+    [Arguments("token")]
+    [Arguments("endpoint")]
+    [Arguments("factory")]
+    public async Task A_bearer_store_rejects_credential_or_target_changes(string setting)
+    {
+        var client = Substitute.For<ISurrealDbClient>();
+        await using var store = new DocumentStore(new StoreOptions { Token = "configured-token" });
+        switch (setting)
+        {
+            case "token": store.Options.Token = null; break;
+            case "endpoint": store.Options.Endpoint = "wss://other.invalid"; break;
+            case "factory": store.Options.ClientFactory = () => client; break;
+        }
+        await Should.ThrowAsync<InvalidOperationException>(
+            () => store.CreateAuthenticatedSessionAsync(client, "app", "cms"));
+        await client.DidNotReceive().CreateSession(Arg.Any<CancellationToken>());
+    }
+
+    [Test]
+    public async Task Tenant_bearer_failure_is_redacted_disposed_and_retryable()
+    {
+        var rejected = Substitute.For<ISurrealDbClient>();
+        var accepted = Substitute.For<ISurrealDbClient>();
+        rejected.Authenticate(Arg.Any<Tokens>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromException(new InvalidOperationException("configured-token")));
+        var created = 0;
+        var options = new StoreOptions
+        {
+            Namespace = "tenant", Token = "configured-token", TenancyStyle = TenancyStyle.DatabasePerTenant,
+            ClientFactory = () => ++created == 1 ? rejected : accepted
+        };
+        await using var selector = new DatabasePerTenantSelector(options);
+        var failure = await Should.ThrowAsync<InvalidOperationException>(
+            () => selector.GetOrCreateClientAsync("a"));
+        failure.ToString().ShouldNotContain("configured-token");
+        await rejected.Received(1).DisposeAsync();
+        await rejected.DidNotReceive().Use(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        (await selector.GetOrCreateClientAsync("a")).ShouldBeSameAs(accepted);
+        Received.InOrder(() =>
+        {
+            accepted.Authenticate(Arg.Is<Tokens>(t => t.Access == "configured-token"), Arg.Any<CancellationToken>());
+            accepted.Use("tenant", "tenant_a", Arg.Any<CancellationToken>());
+        });
+        options.Token = null;
+        await Should.ThrowAsync<InvalidOperationException>(() => selector.GetOrCreateClientAsync("b"));
+        created.ShouldBe(2);
     }
 
     [Test]

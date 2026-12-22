@@ -22,11 +22,13 @@ public class DocumentStore : IDocumentStore, ISessionFactory
     private bool _disposed;
     private readonly SystemAuthenticationScope _systemAuthenticationScope;
     private readonly ScopedSystemCredentials? _scopedSystemCredentials;
+    private readonly BearerCredentials? _bearer;
 
     public DocumentStore(StoreOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
         Options = options;
+        _bearer = BearerCredentials.Capture(options);
         _systemAuthenticationScope = options.SystemAuthenticationScope;
         if (_systemAuthenticationScope != SystemAuthenticationScope.Root)
             _scopedSystemCredentials = new ScopedSystemCredentials(options);
@@ -63,6 +65,7 @@ public class DocumentStore : IDocumentStore, ISessionFactory
     {
         ct.ThrowIfCancellationRequested();
         ValidateSystemAuthentication(Options.Namespace, Options.Database);
+        BearerCredentials.Validate(Options, _bearer);
         // Fast path: already fully initialized
         if (Volatile.Read(ref _initialized) == 2) return;
 
@@ -78,13 +81,14 @@ public class DocumentStore : IDocumentStore, ISessionFactory
 
         ct.ThrowIfCancellationRequested();
         var systemSignIn = ValidateSystemAuthentication(Options.Namespace, Options.Database);
+        BearerCredentials.Validate(Options, _bearer);
         var recordSignIn = CreateRecordAccessSignIn(Options.Namespace, Options.Database);
 
         // DatabasePerTenant: skip connecting to a default database;
         // each tenant gets its own database on first session creation.
         if (Options.TenancyStyle == TenancyStyle.DatabasePerTenant)
         {
-            _tenantSelector = new DatabasePerTenantSelector(Options);
+            _tenantSelector = new DatabasePerTenantSelector(Options, _bearer);
 
             // Apply IConfigureAeroDB modules (manual Configurators list)
             foreach (var configurator in Options.Configurators)
@@ -146,6 +150,8 @@ public class DocumentStore : IDocumentStore, ISessionFactory
             await _client.Connect(ct).ConfigureAwait(false);
             if (systemSignIn is not null)
                 await SignInSystemAsync(_client, systemSignIn, ct).ConfigureAwait(false);
+            if (_bearer is not null)
+                await _client.Authenticate(_bearer.Tokens, ct).ConfigureAwait(false);
             if (recordSignIn is not null)
                 await SignInRecordAsync(_client, recordSignIn, ct).ConfigureAwait(false);
             await _client.Use(ns, db, ct).ConfigureAwait(false);
@@ -168,9 +174,9 @@ public class DocumentStore : IDocumentStore, ISessionFactory
                 surrealOptionsBuilder.WithPassword(systemSignIn?.Password ?? Options.Password);
             }
 
-            if (systemSignIn is null && recordSignIn is null && !string.IsNullOrWhiteSpace(Options.Token))
+            if (_bearer is not null)
             {
-                surrealOptionsBuilder.WithToken(Options.Token);
+                surrealOptionsBuilder.WithToken(_bearer.Tokens.Access);
             }
 
             if (systemSignIn is not null)
@@ -189,7 +195,12 @@ public class DocumentStore : IDocumentStore, ISessionFactory
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            if (_bearer is not null) throw new OperationCanceledException(ct);
             throw;
+        }
+        catch when (_bearer is not null)
+        {
+            throw new InvalidOperationException("Bearer authentication failed.");
         }
         catch when (systemSignIn is not null)
         {
@@ -573,7 +584,7 @@ public class DocumentStore : IDocumentStore, ISessionFactory
                 }
                 catch (Exception cleanupException)
                 {
-                    if (_scopedSystemCredentials is not null)
+                    if (_scopedSystemCredentials is not null || _bearer is not null)
                         _logger.LogWarning("Failed to dispose scoped AeroDB resources after initialization failure.");
                     else
                         _logger.LogWarning(cleanupException,
@@ -800,25 +811,32 @@ public class DocumentStore : IDocumentStore, ISessionFactory
 
         ct.ThrowIfCancellationRequested();
         var systemSignIn = ValidateSystemAuthentication(ns, db);
-        if (systemSignIn is not null)
+        BearerCredentials.Validate(Options, _bearer);
+        if (systemSignIn is not null || _bearer is not null)
         {
             ISurrealDbSession? child = null;
             try
             {
                 // Explicit scoped credentials always replace inherited authority.
                 child = await client.CreateSession(ct).ConfigureAwait(false);
-                await SignInSystemAsync(child, systemSignIn, ct).ConfigureAwait(false);
+                if (_bearer is not null)
+                    await child.Authenticate(_bearer.Tokens, ct).ConfigureAwait(false);
+                else
+                    await SignInSystemAsync(child, systemSignIn!, ct).ConfigureAwait(false);
                 await child.Use(ns, db, ct).ConfigureAwait(false);
                 return child;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 await DisposeScopedChildAsync(child).ConfigureAwait(false);
+                if (_bearer is not null) throw new OperationCanceledException(ct);
                 throw;
             }
             catch
             {
                 await DisposeScopedChildAsync(child).ConfigureAwait(false);
+                if (_bearer is not null)
+                    throw new InvalidOperationException("Bearer authentication failed.");
                 throw new InvalidOperationException("Scoped system authentication failed.");
             }
         }
@@ -864,13 +882,6 @@ public class DocumentStore : IDocumentStore, ISessionFactory
                 await fork.DisposeAsync().ConfigureAwait(false);
                 throw;
             }
-        }
-
-        if (!string.IsNullOrWhiteSpace(Options.Token))
-        {
-            throw new InvalidOperationException(
-                "Token-authenticated child sessions require an authenticated parent session. " +
-                "Configure a session-backed client so child sessions can be forked.");
         }
 
         ISurrealDbSession? session = null;

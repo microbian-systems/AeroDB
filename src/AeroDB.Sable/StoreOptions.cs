@@ -29,6 +29,11 @@ public class StoreOptions : IReadOnlyStoreOptions
     }
     public string? Username { get; set; }
     public string? Password { get; set; }
+    /// <summary>
+    /// Access token for the client and each isolated session. Configure before
+    /// constructing the store, without a Bearer prefix or other credentials.
+    /// Create a new store when rotating the token or changing the endpoint.
+    /// </summary>
     public string? Token { get; set; }
 
     /// <summary>
