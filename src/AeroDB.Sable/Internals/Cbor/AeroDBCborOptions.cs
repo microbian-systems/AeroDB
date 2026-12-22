@@ -1,13 +1,33 @@
+using System.Buffers;
 using System.Text.Json;
 using AeroDB.Sable.LiveQuery;
 using Dahomey.Cbor;
-using SurrealDb.Net.Internals.Cbor;
 using SurrealDb.Net;
+using SurrealDb.Net.Internals.Cbor;
+using SurrealDb.Net.Models.Auth;
+using CborSerializer = Dahomey.Cbor.Cbor;
 
 namespace AeroDB.Sable.Internals.Cbor;
 
 internal static class AeroDBCborOptions
 {
+    // The SDK's Authenticate API accepts Tokens, whose constructors are internal.
+    // Its registered converter accepts a single CBOR string for access-only tokens.
+    internal static Tokens ReadBearerToken(string token)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        try
+        {
+            var options = GetCborSerializerOptions();
+            CborSerializer.Serialize(token, buffer, options);
+            return CborSerializer.Deserialize<Tokens>(buffer.WrittenSpan, options);
+        }
+        finally
+        {
+            buffer.Clear();
+        }
+    }
+
     public static CborOptions GetCborSerializerOptions()
     {
         return SurrealDbCborOptions.GetCborSerializerOptions(Configure);
