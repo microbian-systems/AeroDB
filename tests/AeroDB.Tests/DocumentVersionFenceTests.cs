@@ -252,6 +252,150 @@ public sealed class DocumentVersionFenceTests
     }
 
     [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task Long_fence_and_distinct_store_commit_in_either_queue_order(bool fenceFirst)
+    {
+        await using var store = await CreateLongStoreAsync();
+        var source = RecordId.From("long_versioned_document", 100L);
+        var target = RecordId.From("long_versioned_document", 200L);
+        await SeedVersionAsync<LongVersionedDocument>(store, source, 5);
+        await using var session = await store.LightweightSessionAsync();
+        var translation = new LongVersionedDocument { Id = 200, Name = "translation" };
+        if (!fenceFirst) session.Store(translation);
+        var fence = session.FenceExpectedVersion<LongVersionedDocument>(100L, 5);
+        if (fenceFirst) session.Store(translation);
+
+        (await session.SaveChangesAsync()).ShouldBe(2);
+        fence.CommittedVersion.ShouldBe(6);
+        (await ReadVersionAsync(store, source)).ShouldBe(6);
+        (await ReadNameInDatabaseAsync(store, null, source)).ShouldBe("seed");
+        (await ReadNameInDatabaseAsync(store, null, target)).ShouldBe("translation");
+    }
+
+    [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task Distinct_expected_update_respects_explicit_commit_or_rollback(bool commit)
+    {
+        await using var store = await CreateLongStoreAsync();
+        var source = RecordId.From("long_versioned_document", 100L);
+        var target = RecordId.From("long_versioned_document", 200L);
+        await SeedVersionAsync<LongVersionedDocument>(store, source, 5);
+        await SeedVersionAsync<LongVersionedDocument>(store, target, 2);
+        await using var session = await store.LightweightSessionAsync();
+        await using var tx = await session.BeginTransactionAsync();
+        var fence = session.FenceExpectedVersion<LongVersionedDocument>(100L, 5);
+        session.UpdateExpectedVersion(new LongVersionedDocument { Id = 200, Version = 2, Name = "new" }, 2);
+        await session.SaveChangesAsync();
+        fence.Status.ShouldBe(VersionFenceStatus.Applied);
+        fence.CommittedVersion.ShouldBeNull();
+        if (commit) await tx.CommitAsync();
+        else await tx.RollbackAsync();
+        fence.Status.ShouldBe(commit ? VersionFenceStatus.Committed : VersionFenceStatus.RolledBack);
+        (await ReadVersionAsync(store, source)).ShouldBe(commit ? 6 : 5);
+        (await ReadNameInDatabaseAsync(store, null, target)).ShouldBe(commit ? "new" : "seed");
+    }
+
+    [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task Distinct_long_writes_in_separate_saves_still_conflict_in_one_transaction(bool fenceFirst)
+    {
+        await using var store = await CreateLongStoreAsync();
+        var source = RecordId.From("long_versioned_document", 100L);
+        await SeedVersionAsync<LongVersionedDocument>(store, source, 5);
+        await using var session = await store.LightweightSessionAsync();
+        await using var tx = await session.BeginTransactionAsync();
+        var translation = new LongVersionedDocument { Id = 200, Name = "new" };
+        if (fenceFirst)
+        {
+            session.FenceExpectedVersion<LongVersionedDocument>(100L, 5);
+            await session.SaveChangesAsync();
+            session.Store(translation);
+            await Should.ThrowAsync<InvalidOperationException>(() => session.SaveChangesAsync());
+        }
+        else
+        {
+            session.Store(translation);
+            await session.SaveChangesAsync();
+            Should.Throw<InvalidOperationException>(() => session.FenceExpectedVersion<LongVersionedDocument>(100L, 5));
+        }
+        await tx.RollbackAsync();
+        (await ReadVersionAsync(store, source)).ShouldBe(5);
+    }
+
+    [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task Peer_change_to_source_or_translation_prevents_both_writes(bool changeSource)
+    {
+        await using var store = await CreateLongStoreAsync();
+        var source = RecordId.From("long_versioned_document", 100L);
+        var target = RecordId.From("long_versioned_document", 200L);
+        await SeedVersionAsync<LongVersionedDocument>(store, source, 5);
+        await SeedVersionAsync<LongVersionedDocument>(store, target, 2);
+        await using var session = await store.LightweightSessionAsync();
+        var fence = session.FenceExpectedVersion<LongVersionedDocument>(100L, 5);
+        session.UpdateExpectedVersion(new LongVersionedDocument { Id = 200, Version = 2, Name = "new" }, 2);
+        await using (var peer = await store.LightweightSessionAsync())
+        {
+            peer.FenceExpectedVersion<LongVersionedDocument>(changeSource ? 100L : 200L, changeSource ? 5 : 2);
+            await peer.SaveChangesAsync();
+        }
+        await Should.ThrowAsync<ConcurrencyException>(() => session.SaveChangesAsync());
+        fence.Status.ShouldBe(VersionFenceStatus.RolledBack);
+        (await ReadVersionAsync(store, source)).ShouldBe(changeSource ? 6 : 5);
+        (await ReadVersionAsync(store, target)).ShouldBe(changeSource ? 2 : 3);
+        (await ReadNameInDatabaseAsync(store, null, target)).ShouldBe("seed");
+    }
+
+    [Test]
+    [Arguments(0L)]
+    [Arguments(100L)]
+    [Arguments(200L)]
+    public async Task Long_write_must_be_identifiable_and_disjoint_from_every_fence(long id)
+    {
+        await using var store = await CreateLongStoreAsync();
+        await using var session = await store.LightweightSessionAsync();
+        session.FenceExpectedVersion<LongVersionedDocument>(100L, 5);
+        session.FenceExpectedVersion<LongVersionedDocument>(200L, 5);
+        session.Store(new LongVersionedDocument { Id = id });
+        await Should.ThrowAsync<InvalidOperationException>(() => session.SaveChangesAsync());
+    }
+
+    [Test]
+    [Arguments(0L)]
+    [Arguments(100L)]
+    [Arguments(300L)]
+    public async Task Store_listener_cannot_retarget_a_disjoint_write(long newTarget)
+    {
+        await using var store = await CreateLongStoreAsync();
+        var source = RecordId.From("long_versioned_document", 100L);
+        await SeedVersionAsync<LongVersionedDocument>(store, source, 5);
+        await using var session = await store.LightweightSessionAsync();
+        session.Listeners.Add(new ChangeIdentity(newTarget));
+        session.FenceExpectedVersion<LongVersionedDocument>(100L, 5);
+        session.Store(new LongVersionedDocument { Id = 200, Name = "new" });
+        await Should.ThrowAsync<InvalidOperationException>(() => session.SaveChangesAsync());
+        (await ReadVersionAsync(store, source)).ShouldBe(5);
+        (await ReadNameInDatabaseAsync(store, null, source)).ShouldBe("seed");
+    }
+
+    private sealed class ChangeIdentity(long id) : IDocumentSessionListener
+    {
+        public Task BeforeStoreAsync(IDocumentSession session, object entity, CancellationToken ct)
+        {
+            ((LongVersionedDocument)entity).Id = id;
+            return Task.CompletedTask;
+        }
+    }
+
+    private static async Task<IDocumentStore> CreateLongStoreAsync()
+        => await TestHarness.CreateStoreAsync(options =>
+            options.Schema.For<LongVersionedDocument>().SetSchemaMode(SchemaMode.Flexible));
+
+    [Test]
     public async Task Fence_rejects_overlapping_document_write()
     {
         await using var store = await TestHarness.CreateStoreAsync();

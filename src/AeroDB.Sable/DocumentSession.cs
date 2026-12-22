@@ -923,7 +923,8 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         // SurrealDB cannot span multiple databases in a single transaction,
         // so we reject cross-database batches up front.
         // This check must happen BEFORE the try/catch so the exception is not wrapped.
-        ValidateVersionFenceOperationOverlap(ActiveVersionFences);
+        var disjointWrites = versionFenceSnapshot.Length > 0 ? new Dictionary<Operation, long>() : null;
+        ValidateVersionFenceOperationOverlap(ActiveVersionFences, disjointWrites);
         ValidateVersionFenceSessionScope(ActiveVersionFences);
 
         var databaseTargets = _unitOfWork.Operations
@@ -1069,7 +1070,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                 // writes. A later failure rolls the increments back with the transaction.
                 if (versionFenceSnapshot.Length > 0)
                 {
-                    ValidateVersionFenceOperationOverlap(ActiveVersionFences);
+                    ValidateVersionFenceOperationOverlap(ActiveVersionFences, disjointWrites);
                     ValidateVersionFenceSessionScope(ActiveVersionFences);
                     await ApplyVersionFencesAsync(versionFenceSnapshot, targetSession, ct).ConfigureAwait(false);
                 }
@@ -1213,11 +1214,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                                     break;
                                 }
                                 GenerateGuidIdentityIfEmpty(op.Entity);
-                                if (DocumentIdentityResolver.TryResolve(
-                                        op.Entity,
-                                        table,
-                                        Options.Schema,
-                                        out var addedIdentity))
+                                if (TryResolveStoreIdentity(op, table, disjointWrites, out var addedIdentity))
                                 {
                                     // Use Upsert (create-or-update) for entities with explicit IDs.
                                     // This avoids failure when the record already exists (e.g. from
@@ -1267,11 +1264,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                                     break;
                                 }
                                 GenerateGuidIdentityIfEmpty(op.Entity);
-                                if (DocumentIdentityResolver.TryResolve(
-                                        op.Entity,
-                                        table,
-                                        Options.Schema,
-                                        out var modifiedIdentity))
+                                if (TryResolveStoreIdentity(op, table, disjointWrites, out var modifiedIdentity))
                                 {
                                     if (op.Entity is IRecord record)
                                     {
@@ -1665,7 +1658,7 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
 
                 _recordMutationQueueClosed = true;
                 var recordMutationSnapshot = _queuedRecordMutations.ToArray();
-                ValidateVersionFenceOperationOverlap(ActiveVersionFences);
+                ValidateVersionFenceOperationOverlap(ActiveVersionFences, disjointWrites);
                 ValidateVersionFenceSessionScope(ActiveVersionFences);
                 ValidateRecordMutationsAgainstFences(recordMutationSnapshot, ActiveVersionFences);
                 if (recordMutationSnapshot.Length > 0
@@ -3673,8 +3666,23 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
         }
     }
 
+    // Resolve after BeforeStore listeners and check the exact identity used for
+    // SQL. A listener cannot redirect a checked write or trigger ID generation.
+    private bool TryResolveStoreIdentity(
+        Operation operation, string table, Dictionary<Operation, long>? disjointWrites,
+        out DocumentIdentity identity)
+    {
+        var resolved = DocumentIdentityResolver.TryResolve(operation.Entity, table, Options.Schema, out identity);
+        if (disjointWrites is not null && disjointWrites.TryGetValue(operation, out var original)
+            && (!resolved || identity.RecordId is not RecordIdOf<long> target || target.Id != original
+                || !string.Equals(target.Table, table, StringComparison.Ordinal)))
+            throw new InvalidOperationException("A document write changed identity during a version-fenced save.");
+        return resolved;
+    }
+
     private void ValidateVersionFenceOperationOverlap(
-        IReadOnlyCollection<DocumentVersionFence> fences)
+        IReadOnlyCollection<DocumentVersionFence> fences,
+        Dictionary<Operation, long>? disjointWrites = null)
     {
         if (fences.Count == 0)
             return;
@@ -3718,11 +3726,29 @@ public class DocumentSession : InternalSessionBase, IDocumentSession
                 var (database, table) = MetadataDispatch.GetSchemaTarget(
                     operation.EntityType,
                     Options.Schema);
-                if (!string.Equals(database, fence.Database, StringComparison.Ordinal))
+                if (!string.Equals(NormalizeDatabase(database), NormalizeDatabase(fence.Database), StringComparison.Ordinal))
                     continue;
 
                 if (string.Equals(table, fence.RecordId.Table, StringComparison.Ordinal))
                 {
+                    // A single save may guard one record and store another.
+                    // Only accept exact positive long identities
+                    // on the same mapping. Prior saves retain table-wide fences.
+                    if (operation.Type is OperationType.Added or OperationType.Modified
+                        && operation.EntityType == fence.DocumentType
+                        && operation.Entity.GetType() == operation.EntityType
+                        && operation.Entity is not IRecord
+                        && !_pendingExplicitVersionFences.Contains(fence)
+                        && fence.RecordId is RecordIdOf<long> { Id: > 0 } source
+                        && TryResolveStoreIdentity(operation, table, disjointWrites, out var target)
+                        && target.RecordId is RecordIdOf<long> { Id: > 0 } destination
+                        && string.Equals(destination.Table, table, StringComparison.Ordinal)
+                        && destination.Id != source.Id)
+                    {
+                        disjointWrites?.TryAdd(operation, destination.Id);
+                        continue;
+                    }
+
                     throw new InvalidOperationException(
                         $"Document table '{fence.RecordId.Table}' cannot be both version-fenced and queued " +
                         "for a document write in the same unit of work.");

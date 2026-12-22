@@ -128,6 +128,11 @@ public interface IDocumentOperations
     /// <summary>
     /// Queue a mutating optimistic-concurrency fence for a document with a long identity.
     /// </summary>
+    /// <remarks>
+    /// A single save can also store or update another document of the same mapped
+    /// type with a distinct, stable, positive long ID. This exception excludes
+    /// IRecord entities and separate saves in the same explicit transaction.
+    /// </remarks>
     IDocumentVersionFence FenceExpectedVersion<T>(long id, long expectedVersion) where T : class;
 
     /// <summary>Register an entity with an expected revision for gated updates.</summary>
