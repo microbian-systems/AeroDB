@@ -67,5 +67,5 @@ app.Run();
 
 ## See Also
 
-- [Configuration](/getting-started/configuration/)
-- [Integrations: ASP.NET Identity](/integrations/aspnet-identity/)
+- [Configuration](/AeroDB/getting-started/configuration/)
+- [Integrations: ASP.NET Identity](/AeroDB/integrations/aspnet-identity/)

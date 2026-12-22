@@ -122,12 +122,13 @@ async Task<string> BuildExamplesSection()
     if (Directory.Exists(samplesDir))
     {
         foreach (var csFile in Directory.EnumerateFiles(samplesDir, "*.cs", SearchOption.AllDirectories)
-            .Where(f => !f.Contains("\\bin\\") && !f.Contains("\\obj\\") && !f.Contains("\\Tests\\"))
+            .Where(f => !Path.GetRelativePath(samplesDir, f).Split(Path.DirectorySeparatorChar)
+                .Any(part => part is "bin" or "obj" or "Tests" or "node_modules"))
             .OrderBy(f => f)
             .Take(100))
         {
             var rel = Path.GetRelativePath(repoRoot, csFile).Replace('\\', '/');
-            sb.AppendLine($"### samples/{rel}");
+            sb.AppendLine($"### {rel}");
             sb.AppendLine("```csharp");
             sb.AppendLine(File.ReadAllText(csFile));
             sb.AppendLine("```");
@@ -144,25 +145,15 @@ async Task<string> BuildApiSection()
     {
         var xmlDir = Path.Combine(repoRoot, "src");
         var sb = new StringBuilder();
-        var xdocFiles = Directory.EnumerateFiles(xmlDir, "*.xml", SearchOption.AllDirectories)
-            // Include: Release build output XML, exclude source generators and tests
-            .Where(f => f.Contains("Release")
-                && !f.Contains("SourceGenerators")
-                && !f.Contains("Tests")
-                && !f.Contains("\\obj\\"))
-            // Keep: assembly-specific XML files (AeroDB.Foo.xml), plus main AeroDB.xml
-            .Where(f =>
-            {
-                var name = Path.GetFileName(f);
-                return name.StartsWith("AeroDB.") && name.EndsWith(".xml");
-            })
-            .Distinct()
-            .OrderBy(f => f);
+        var xdocFiles = Directory.EnumerateDirectories(xmlDir, "AeroDB.*")
+            .Where(dir => Path.GetFileName(dir) != "AeroDB.SourceGenerators")
+            .Select(dir => Path.Combine(dir, "bin", "Release", "net11.0", Path.GetFileName(dir) + ".xml"))
+            .Where(File.Exists)
+            .OrderBy(path => path, StringComparer.Ordinal);
 
         foreach (var xdocPath in xdocFiles)
         {
-            var asmName = Path.GetFileNameWithoutExtension(
-                Path.GetDirectoryName(Path.GetDirectoryName(xdocPath))!);
+            var asmName = Path.GetFileNameWithoutExtension(xdocPath);
             sb.AppendLine($"### {asmName}");
             sb.AppendLine();
 
@@ -307,12 +298,12 @@ if (doSplit)
     toc.AppendLine();
     toc.AppendLine("## Quick Reference");
     toc.AppendLine();
-    toc.AppendLine("- **Installation**: `dotnet add package AeroDB`");
+    toc.AppendLine("- **Installation**: `dotnet add package AeroDB.Sable`");
     toc.AppendLine("- **Configuration**: `DocumentStore.For(cfg => cfg.Connection(\"...\"))`");
     toc.AppendLine("- **Querying**: `session.Query<T>().Where(...).ToListAsync()`");
     toc.AppendLine("- **Event Sourcing**: `session.Events.StartStream<T>(...)`");
-    toc.AppendLine("- **GitHub**: https://github.com/microbians/AeroDB");
-    toc.AppendLine("- **Docs**: https://docs.aerodb.io");
+    toc.AppendLine("- **GitHub**: https://github.com/microbian-systems/AeroDB");
+    toc.AppendLine("- **Docs**: https://microbian-systems.github.io/AeroDB/");
 
     await File.WriteAllTextAsync(tocPath, header + toc + footer);
     Console.WriteLine($"  aerodb-llms.txt = {FormatBytes(new FileInfo(tocPath).Length)}");
@@ -322,7 +313,7 @@ if (doSplit)
 var indexJson = $$"""
 {
   "library": "AeroDB",
-  "version": "0.0.8.1-alpha",
+  "version": "{{version}}",
   "generatedAt": "{{DateTimeOffset.UtcNow:O}}",
   "documentation": [
     { "file": "aerodb-llms-getting-started.txt", "topics": ["install", "configuration", "quickstart"] },
@@ -352,9 +343,10 @@ static string DeduplicateCodeBlocks(string content, HashSet<string> seen)
     var inBlock = false;
     var currentBlock = new StringBuilder();
 
-    foreach (var line in content.Split('\n'))
+    using var lines = new StringReader(content);
+    while (lines.ReadLine() is { } line)
     {
-        var trimmed = line.TrimStart();
+        var trimmed = line.Trim();
         if (!inBlock && trimmed.StartsWith("```"))
         {
             inBlock = true;
@@ -379,5 +371,6 @@ static string DeduplicateCodeBlocks(string content, HashSet<string> seen)
             sb.AppendLine(line);
         }
     }
+    if (inBlock) sb.Append(currentBlock);
     return sb.ToString();
 }

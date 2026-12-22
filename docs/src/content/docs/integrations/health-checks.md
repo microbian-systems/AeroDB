@@ -119,5 +119,5 @@ The dashboard displays SurrealDB status alongside all other registered health ch
 
 ## See Also
 
-- [Configuration](/docs/configuration)
-- [Getting Started](/docs/getting-started)
+- [Configuration](/AeroDB/getting-started/configuration/)
+- [Getting Started](/AeroDB/getting-started/installation/)

@@ -108,5 +108,5 @@ builder.Services.AddAeroDbExecutionStrategy();
 
 ## See Also
 
-- [ASP.NET Identity](/docs/integrations/aspnet-identity)
-- [Configuration](/docs/configuration)
+- [ASP.NET Identity](/AeroDB/integrations/aspnet-identity/)
+- [Configuration](/AeroDB/getting-started/configuration/)

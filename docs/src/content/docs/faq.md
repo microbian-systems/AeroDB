@@ -61,7 +61,7 @@ AeroDB offers an **optional** `AeroDB.EntityFrameworkCore` NuGet package that br
 3. Initialize the store: `await store.InitializeAsync()`
 4. Open a session and start working: `var session = store.LightweightSession();`
 
-See the [Getting Started](/docs/getting-started) guide for a full walkthrough.
+See the [Getting Started](/AeroDB/getting-started/installation/) guide for a full walkthrough.
 
 ### Does AeroDB support change tracking and unit-of-work?
 
@@ -77,4 +77,4 @@ AeroDB can auto-generate SurrealDB schemas (DEFINE TABLE, DEFINE FIELD) from you
 
 ### Where can I ask questions or report issues?
 
-Open a [GitHub Issue](https://github.com/microbian-systems/AeroDB/issues) for bugs or feature requests, start a [Discussion](https://github.com/microbian-systems/AeroDB/discussions) for questions, or check the [docs](/docs) for guides and API reference.
+Open a [GitHub Issue](https://github.com/microbian-systems/AeroDB/issues) for bugs or feature requests, start a [Discussion](https://github.com/microbian-systems/AeroDB/discussions) for questions, or check the [docs](/AeroDB/) for guides and API reference.

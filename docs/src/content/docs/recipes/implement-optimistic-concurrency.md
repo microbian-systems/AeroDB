@@ -77,5 +77,5 @@ async Task UpdateEmailAsync(string userId, string newEmail)
 
 ## See Also
 
-- [API: ConcurrencyException](/api/AeroDB.ConcurrencyException)
-- [API: IVersioned](/api/AeroDB.IVersioned)
+- [API: ConcurrencyException](/AeroDB/api/generated/AeroDB.Sable.ConcurrencyException.html)
+- [API: IVersioned](/AeroDB/api/generated/AeroDB.Sable.IVersioned.html)

@@ -59,5 +59,5 @@ app.MapGet("/orders", async (HttpContext ctx, IDocumentStore store) =>
 
 ## See Also
 
-- [Multi-Tenancy](/concepts/multi-tenancy/)
-- [API: TenancyStyle](/api/AeroDB.TenancyStyle)
+- [Multi-Tenancy](/AeroDB/concepts/multi-tenancy/)
+- [API: TenancyStyle](/AeroDB/api/generated/AeroDB.Sable.TenancyStyle.html)

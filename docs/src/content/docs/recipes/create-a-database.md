@@ -49,5 +49,5 @@ Console.WriteLine($"Created user: {alice!.Id}");
 
 ## See Also
 
-- [Configuration](/getting-started/configuration/)
-- [Example: Configuration](/examples/configuration/)
+- [Configuration](/AeroDB/getting-started/configuration/)
+- [Example: Configuration](/AeroDB/examples/configuration/)

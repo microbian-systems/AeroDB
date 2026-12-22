@@ -66,5 +66,5 @@ surreal import --conn ws://localhost:8000 --user root --pass root \
 
 ## See Also
 
-- [Raw SurrealQL](/guides/surrealql/)
+- [Raw SurrealQL](/AeroDB/guides/surrealql/)
 - [SurrealDB CLI docs](https://surrealdb.com/docs/cli)

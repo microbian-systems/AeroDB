@@ -81,7 +81,7 @@ public class Order
 
 ## Projections
 
-Projections create derived read models from event streams. See the [Projections](./projections) page for details.
+Projections create derived read models from event streams. See the [Projections](/AeroDB/concepts/projections/) page for details.
 
 ## Change Log / Audit Trails
 

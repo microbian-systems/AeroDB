@@ -437,3 +437,8 @@ FodyWeavers.xsd
 .fake
 
 build/nupkgs/
+
+# Generated API reference
+/docfx/generated/
+/docs/public/api/
+/docs/.astro/

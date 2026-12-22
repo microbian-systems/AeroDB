@@ -74,5 +74,5 @@ var state = await session.LiveQuery<Order>()
 
 ## See Also
 
-- [Live Queries](/guides/live-queries) — basic live query setup
-- [Live Query Examples](/examples/live-queries) — real-world patterns
+- [Live Queries](/AeroDB/guides/live-queries/) — basic live query setup
+- [Live Query Examples](/AeroDB/examples/live-queries/) — real-world patterns
