@@ -1,0 +1,6 @@
+<Project>
+  <Import Project="../../src/Directory.Packages.props" />
+  <ItemGroup Condition="'$(TickerQProviderTestVersion)' != ''">
+    <PackageVersion Include="AeroDB.TickerQ" Version="[$(TickerQProviderTestVersion)]" />
+  </ItemGroup>
+</Project>

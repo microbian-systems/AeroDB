@@ -1800,7 +1800,7 @@ internal sealed class SurrealQueryProvider : IQueryProvider
         result.Projection = builder.BuildSelect();
         if (builder.GroupByClause is not null)
             result.GroupBy = builder.GroupByClause.Split(", ").ToList();
-        else
+        else if (builder.HasAggregateColumns)
             result.GroupAll = true;
 
         var surql = result.ToSurrealQL();

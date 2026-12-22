@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
+    <WarningsAsErrors>$(WarningsAsErrors);SYSLIB1038;SYSLIB1030</WarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Condition="'$(TickerQProviderTestVersion)' == ''" Include="../../src/AeroDB.TickerQ/AeroDB.TickerQ.csproj" />
+    <PackageReference Condition="'$(TickerQProviderTestVersion)' != ''" Include="AeroDB.TickerQ" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" />
+    <PackageReference Include="SurrealDb.Embedded.InMemory" />
+    <PackageReference Include="TickerQ" />
+    <PackageReference Include="TickerQ.Utilities" />
+    <PackageReference Include="TUnit" />
+    <PackageReference Include="Shouldly" />
+  </ItemGroup>
+</Project>
